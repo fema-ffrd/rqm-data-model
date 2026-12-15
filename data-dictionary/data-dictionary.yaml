@@ -1,385 +1,397 @@
 # =============================================================================
-# Risk Quantification Methodology (RQM) Data Model — Data Dictionary
+# Risk Quantification Methodology (RQM) Data Model — Universal Building Schema
 # -----------------------------------------------------------------------------
-# Re-architects deterministic building-loss inputs (flood depth, foundation
-# type, first-floor height, depth-damage function) into first-class,
-# versioned DISTRIBUTION objects for probabilistic risk assessment.
+# A source-agnostic building inventory (data model 1.0,
+# ADR-universal-building-schema): every inventory — the National Structure
+# Inventory, assessor rolls, field surveys, commercial portfolios, footprint
+# and 3D-model collections — is normalized onto one canonical building schema
+# through a user-provided YAML spec. No source is privileged; a new NSI
+# release with renamed fields needs a new spec, not a schema change.
+# Canonical names follow the inland-consequences / sphere-core target fields;
+# units are US customary (feet, square feet, USD).
 #
-# Goals: (1) inventory/component coverage, (2) uncertainty quantification,
-#        (3) versioning / provenance.
+# First-class multiple geometries per building (ADR-geometry preserved):
+# points, 2D footprints, and 3D envelopes (MULTIPOLYGON Z surfaces), tagged
+# with a CityGML-style level of detail; geometry-only specs attach further
+# representations to another source's buildings.
 #
-# Storage tiers:
-#   postgres  -> relational integrity: inventory, distribution specs, results, provenance
-#   iceberg   -> ensemble-scale realization draws & aggregates (schema evolution, time-travel)
-#   icechunk  -> n-dimensional gridded hazard fields (Zarr; Git-like versioning)
+# The hybrid data model's full-coverage dictionary is preserved at
+# data-dictionary-full.yaml; deferred domains and their re-entry points are
+# documented in ADR-nsi-minimal.
+#
+# Storage tier:
+#   iceberg -> relational, versioned Iceberg (format-version 3) tables accessed
+#              via Apache Sedona (Spark 4.1) for SQL, geometry (ST_*), and
+#              batch ingest. Geometry columns use the native Iceberg v3
+#              GEOMETRY type. All tables live in the `inventory` namespace
+#              (rqm.inventory.<table>).
+#
+# Versioning (ADR-versioning): named inventory versions are Iceberg tags on
+# buildings + geometries (and the sidecar tables source_attributes +
+# building_lineage), registered in inventory_versions, with per-building
+# changes in inventory_changes. Project inventories are Iceberg branches.
+#
+# Multiple sources (ADR-multi-source): inventories sit side by side in
+# buildings, scoped by source_ref and registered in sources.
+#
+# Sidecar attributes and lineage (ADR-source-sidecar-attributes): source
+# fields with no canonical column are carried through into
+# source_attributes; building_lineage records which load and which spec
+# (registered by its canonical hash in source_specs) produced each building.
 # =============================================================================
 
 metadata:
-  model_name: Risk Quantification Methodology (RQM) Data Model
-  version: 0.1.0
-  companion_repo: fema-ffrd/inland-consequences (SPHERE core schemas)
-  storage_tiers: [postgres, iceberg, icechunk]
-  domains: [inventory, attribute_uncertainty, hazard_linkage, ddf, realization_results, provenance]
+  model_name: Risk Quantification Methodology (RQM) Data Model — Universal Building Schema
+  version: 1.0.0
+  companion_repo: fema-ffrd/inland-consequences
+  storage_tiers: [iceberg]
+  query_engine: Apache Sedona (Spark 4.1)
+  domains: [inventory]
 
 # -----------------------------------------------------------------------------
 # ENUMERATIONS
+# Inlined as varchar + CHECK/enum declaration, storing the most granular codes
+# (coarser tool vocabularies, e.g. the inland SLAB / SHALLOW / BASEMENT / PILE
+# foundation types, are applied by export profiles). No lookup table buys
+# anything until per-code metadata (RSMeans rates, fragility curves) is
+# needed — and adding a lookup is additive, not a schema break.
 # -----------------------------------------------------------------------------
 enums:
-  dist_family:
-    - categorical          # PMF over discrete classes (e.g. foundation_type)
-    - bernoulli
-    - empirical            # sampled from an empirical CDF / value set
-    - normal
-    - truncated_normal
-    - lognormal
-    - uniform
-    - triangular
-    - deterministic        # degenerate distribution (back-compat / pinned value)
-  foundation_class:
-    - Slab
-    - CrawlSpace
-    - Basement
-    - Pier
-    - Pile
-    - SolidWall
-    - FillOrElevated
-  peril_type:
-    - riverine
-    - coastal
-    - compound
-  ddf_kind:
-    - building             # bddf_id
-    - content              # cddf_id
-    - inventory            # iddf_id
-  run_status:
-    - queued
-    - running
-    - success
-    - failed
-    - superseded
-  shuffle_policy:
-    - independent          # each building drawn independently
-    - region_correlated    # draws correlated within a region/community
-    - inventory_locked     # foundation fixed per inventory snapshot
-  component_type:
-    - finish
-    - foundation
-    - structure
-    - contents
-    - inventory
-  agg_level:
-    - building
-    - census_block
-    - community
-  run_type:
-    - loss
-    - sensitivity
-    - calibration
-  entity_type:
-    - buildings
-    - attribute_distributions
-    - foundation_pmf
-    - ddf_library
-    - events
+  occupancy_type:
+    # Hazus occupancy classes; qualified codes such as RES1-1SNB (stories,
+    # basement) are accepted for any listed base class.
+    - RES1          # Single-family
+    - RES2          # Mobile home
+    - RES3A         # Multi-family 2 units
+    - RES3B         # Multi-family 3-4 units
+    - RES3C         # Multi-family 5-9 units
+    - RES3D         # Multi-family 10-19 units
+    - RES3E         # Multi-family 20-49 units
+    - RES3F         # Multi-family 50+ units
+    - RES4          # Hotel / motel
+    - RES5          # Institutional dorm
+    - RES6          # Nursing home
+    - COM1          # Retail trade
+    - COM2          # Wholesale trade
+    - COM3          # Personal / repair services
+    - COM4          # Professional offices
+    - COM5          # Bank
+    - COM6          # Hospital
+    - COM7          # Medical office / clinic
+    - COM8          # Entertainment / recreation
+    - COM9          # Theater
+    - COM10         # Parking garage
+    - IND1          # Heavy industrial
+    - IND2          # Light industrial
+    - IND3          # Food / drugs / chemicals
+    - IND4          # Metals / mineral processing
+    - IND5          # High technology
+    - IND6          # Construction
+    - AGR1          # Agriculture
+    - GOV1          # General services
+    - GOV2          # Emergency response
+    - EDU1          # Schools
+    - EDU2          # Colleges / universities
+    - REL1          # Churches / non-profit
+  damage_category:
+    - RES           # Residential
+    - COM           # Commercial
+    - IND           # Industrial
+    - PUB           # Public
+    - AGR           # Agricultural
+  general_building_type:
+    - W             # Wood
+    - M             # Masonry
+    - C             # Concrete
+    - S             # Steel
+    - MH            # Manufactured housing (NSI code H)
+  foundation_type:
+    - S             # Slab on grade
+    - C             # Crawlspace
+    - B             # Basement
+    - P             # Pier / post
+    - F             # Fill
+    - W             # Solid wall
+    - I             # Pile
+  vertical_datum:
+    - NAVD88
+    - NGVD29
+    - UNKNOWN
+  value_basis:
+    - replacement   # full replacement cost
+    - depreciated   # depreciated replacement cost (e.g. NSI public release)
+    - market
+    - assessed
+    - unknown
+  geometry_role:
+    - point         # lod 0; the selected computation point is one
+    - footprint     # lod 0 polygon / multipolygon
+    - envelope_3d   # lod 1-3 MULTIPOLYGON Z surfaces (block, roof shapes, detailed)
+  geometry_purpose:
+    - computation
+    - hazard_sampling
+    - display
+    - qc
+  version_kind:
+    - release       # a new source dataset loaded in full
+    - edit          # in-place edits, or a revised copy of the dataset
+    - merge         # a branch merged into another branch
+  change_kind:
+    - added
+    - removed
+    - modified
+  source_kind:
+    # Kinds of building inventory (RQM-04: national, local, commercial, or
+    # project-specific); enum of sources.source_kind.
+    - national_inventory    # e.g. NSI
+    - local_inventory       # county assessor, municipal building inventory
+    - commercial_inventory  # vendor building / parcel datasets
+    - project_inventory     # planned or study-specific structures
+    - field_survey          # structures measured in the field
+    - remote_sensing        # footprints or attributes derived from imagery / lidar
+    - other
 
 # -----------------------------------------------------------------------------
-# DOMAIN A — INVENTORY  (coverage of building inventory / components)
+# DOMAIN A — INVENTORY  (NSI structures + first-class geometry)
 # -----------------------------------------------------------------------------
 tables:
 
   buildings:
     domain: inventory
-    storage: postgres
-    grain: One row per structure.
-    description: >
-      Anchor structure inventory, sourced from NSI / HAZUS. Holds identity,
-      geometry, and immutable/base attributes. Probabilistic attributes are NOT
-      stored here — they live in attribute_distributions and are resolved per
-      realization. Field aliases align to SPHERE core buildings schema.
-    columns:
-      - {name: building_id,        type: bigint,          pk: true,  nullable: false, description: Surrogate primary key.}
-      - {name: fd_id,              type: bigint,          nullable: true,  description: Source NSI/HAZUS structure id (alias id/bldg_id/fd_id).}
-      - {name: geom,               type: geometry(Point,5070), nullable: false, description: Structure point location (CONUS Albers, EPSG:5070).}
-      - {name: occupancy_type,     type: varchar(16),     nullable: false, description: Occupancy/occtype (e.g. RES1, COM1).}
-      - {name: general_building_type, type: varchar(32),  nullable: true,  description: General construction class (bldgtype).}
-      - {name: number_stories,     type: smallint,        nullable: true,  description: Story count (num_story).}
-      - {name: area_sqft,          type: double,          nullable: true,  description: Footprint/floor area, square feet (sqft).}
-      - {name: building_cost,      type: double,          nullable: true,  description: Structure replacement cost, USD (val_struct).}
-      - {name: content_cost,       type: double,          nullable: true,  description: Contents replacement cost, USD (val_cont).}
-      - {name: inventory_cost,     type: double,          nullable: true,  description: Business inventory cost, USD (val_inv).}
-      - {name: census_block,       type: varchar(15),     nullable: true,  description: Census block GEOID for community aggregation.}
-      - {name: inventory_version_id, type: bigint,        fk: versioning.version_id, nullable: false, description: Snapshot/version of the inventory this row belongs to.}
-      - {name: created_at,         type: timestamptz,     nullable: false, description: Row insertion timestamp.}
-
-  building_components:
-    domain: inventory
-    storage: postgres
-    grain: One row per damageable sub-assembly of a building.
-    description: >
-      Decomposes a structure into modular, shareable components (finish,
-      foundation, structure, contents, inventory) so component-/fragility-level
-      loss can be added without a schema break. Realizes the roadmap
-      "Components" concept (modular, improvable, reproducible).
-    columns:
-      - {name: component_id,   type: bigint,      pk: true,  nullable: false, description: Surrogate primary key.}
-      - {name: building_id,    type: bigint,      fk: buildings.building_id, nullable: false, description: Parent structure.}
-      - {name: component_type, type: varchar(24), nullable: false, description: 'One of finish|foundation|structure|contents|inventory (enum component_type).'}
-      - {name: generic_id,     type: bigint,      fk: generics.generic_id, nullable: false, description: Controlled-vocabulary inventory/component type.}
-      - {name: replacement_cost, type: double,    nullable: true,  description: Component replacement value, USD (for component-level loss).}
-      - {name: notes,          type: text,        nullable: true,  description: Free-text provenance / assumptions.}
-
-  generics:
-    domain: inventory
-    storage: postgres
-    grain: One row per controlled-vocabulary asset/component type.
-    description: >
-      Extensible "Generics" standard. Lets the same core model host non-building
-      inventories (transportation, utilities) in the future without redesign.
-    columns:
-      - {name: generic_id,   type: bigint,      pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: category,     type: varchar(32), nullable: false, description: Top-level class (Buildings, Transportation, Utilities...).}
-      - {name: subtype,      type: varchar(64), nullable: false, description: Specific type within the category.}
-      - {name: schema_ref,   type: varchar(128),nullable: true,  description: Pointer to the type-specific attribute schema.}
-
-# -----------------------------------------------------------------------------
-# DOMAIN B — ATTRIBUTE UNCERTAINTY  (uncertainty quantification, core paradigm)
-# -----------------------------------------------------------------------------
-  attribute_distributions:
-    domain: attribute_uncertainty
-    storage: postgres
-    grain: One row per (building/component, attribute, version).
-    description: >
-      The heart of the probabilistic model. Replaces a scalar attribute value
-      with a typed, versioned distribution SPECIFICATION. Covers probabilistic
-      first-floor height, the "shuffled" foundation type, and any other
-      uncertain building attribute. Sampling engine reads these rows to draw
-      per-realization values.
-    columns:
-      - {name: dist_id,        type: bigint,       pk: true,  nullable: false, description: Surrogate primary key.}
-      - {name: building_id,    type: bigint,       fk: buildings.building_id, nullable: false, description: Structure the distribution applies to.}
-      - {name: component_id,   type: bigint,       fk: building_components.component_id, nullable: true, description: Optional component scope (null = whole building).}
-      - {name: attribute_name, type: varchar(48),  nullable: false, description: Attribute described, e.g. foundation_type, first_floor_height.}
-      - {name: dist_family,    type: varchar(24),  nullable: false, description: Distribution family (enum dist_family).}
-      - {name: parameters,     type: jsonb,        nullable: false, description: 'Family params, e.g. {"mu":1.5,"sigma":0.4,"lower":0} or PMF {"Slab":0.6,"Crawl":0.3}.'}
-      - {name: conditioning,   type: jsonb,        nullable: true,  description: 'Dependencies, e.g. FFH conditioned on sampled foundation_class.'}
-      - {name: units,          type: varchar(16),  nullable: true,  description: Physical units of the sampled quantity (ft, m, class).}
-      - {name: source,         type: varchar(128), nullable: true,  description: Data source / method used to fit the distribution.}
-      - {name: confidence,     type: real,         nullable: true,  description: "Analyst/model confidence score in [0,1]."}
-      - {name: version_id,     type: bigint,       fk: versioning.version_id, nullable: false, description: Version/lineage of this distribution spec.}
-
-  foundation_pmf:
-    domain: attribute_uncertainty
-    storage: postgres
-    grain: One row per (building, foundation_class) probability-mass entry.
-    description: >
-      Explicit representation of the "shuffled" foundation type. Stores the
-      probability mass per class plus the shuffle/sampling policy so that draws
-      are reproducible and consistent across a community run.
-    columns:
-      - {name: pmf_id,          type: bigint,      pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: building_id,     type: bigint,      fk: buildings.building_id, nullable: false, description: Structure this PMF applies to.}
-      - {name: foundation_class,type: varchar(24), nullable: false, description: Foundation class (enum foundation_class).}
-      - {name: probability,     type: real,        nullable: false, description: Probability mass for the class; sums to 1 per building.}
-      - {name: shuffle_policy,  type: varchar(24), nullable: false, description: 'independent | region_correlated | inventory_locked (enum shuffle_policy).'}
-      - {name: version_id,      type: bigint,      fk: versioning.version_id, nullable: false, description: Version of this PMF.}
-
-# -----------------------------------------------------------------------------
-# DOMAIN C — HAZARD LINKAGE  (probabilistic flood depth)
-# -----------------------------------------------------------------------------
-  events:
-    domain: hazard_linkage
-    storage: postgres
-    grain: One row per hazard event / scenario.
-    description: >
-      Canonical registry of hazard events and scenarios. Gives the event_id
-      referenced by run_catalog, hazard_links, and loss_realizations a single
-      authoritative home so every run, hazard surface, and loss draw ties back
-      to a named, versioned scenario.
-    columns:
-      - {name: event_id,      type: bigint,       pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: event_name,    type: varchar(96),  nullable: false, description: Human-readable event/scenario name.}
-      - {name: peril_type,    type: varchar(12),  nullable: false, description: 'riverine | coastal | compound (enum peril_type).'}
-      - {name: aep,           type: real,         nullable: true,  description: Representative annual exceedance probability, if AEP-based.}
-      - {name: return_period, type: real,         nullable: true,  description: Representative return period in years, if applicable.}
-      - {name: description,   type: text,         nullable: true,  description: Free-text scenario description / assumptions.}
-      - {name: source,        type: varchar(128), nullable: true,  description: Source model or study that defined the event.}
-      - {name: version_id,    type: bigint,       fk: versioning.version_id, nullable: false, description: Version/lineage of this event definition.}
-      - {name: created_at,    type: timestamptz,  nullable: false, description: Row insertion timestamp.}
-
-  hazard_links:
-    domain: hazard_linkage
-    storage: postgres
-    grain: One row per (building, AEP/event) hazard association.
-    description: >
-      Links a structure to a versioned gridded depth surface (Icechunk/Zarr)
-      and its uncertainty layer, instead of copying a scalar depth into the
-      building row. Supports AEP depth rasters plus velocity/duration/uncertainty
-      layers (Inland Consequences pattern).
-    columns:
-      - {name: hazard_link_id,   type: bigint,       pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: building_id,      type: bigint,       fk: buildings.building_id, nullable: false, description: Structure.}
-      - {name: event_id,         type: bigint,       fk: events.event_id, nullable: true, description: Event/scenario this surface represents (null for pure AEP surfaces).}
-      - {name: aep,              type: real,         nullable: true,  description: Annual exceedance probability of the associated surface.}
-      - {name: peril_type,       type: varchar(12),  nullable: false, description: riverine | coastal | compound (enum peril_type).}
-      - {name: depth_grid_uri,   type: varchar(256), nullable: false, description: Icechunk repo/branch URI for the depth field (versioned).}
-      - {name: velocity_grid_uri,type: varchar(256), nullable: true,  description: Optional velocity field URI.}
-      - {name: duration_grid_uri,type: varchar(256), nullable: true,  description: Optional duration field URI.}
-      - {name: depth_dist_family,type: varchar(24),  nullable: false, description: Distribution family of depth-in-structure uncertainty.}
-      - {name: depth_parameters, type: jsonb,        nullable: false, description: 'Params of the depth-in-structure distribution at this point.'}
-      - {name: grid_version,     type: varchar(64),  nullable: false, description: Icechunk snapshot/commit id for reproducibility.}
-
-# -----------------------------------------------------------------------------
-# DOMAIN D — DDF  (probabilistic depth-damage functions)
-# -----------------------------------------------------------------------------
-  ddf_library:
-    domain: ddf
-    storage: postgres
-    grain: One row per depth-damage function version.
-    description: >
-      Versioned registry of depth-damage functions keyed by SPHERE ddf ids
-      (bddf_id/cddf_id/iddf_id). Maps functions to occupancy, foundation and
-      peril so damage-function assignment is explicit and auditable.
-    columns:
-      - {name: ddf_id,           type: bigint,       pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: ddf_code,         type: varchar(48),  nullable: false, description: External id (maps to bddf_id/cddf_id/iddf_id).}
-      - {name: ddf_kind,         type: varchar(12),  nullable: false, description: building | content | inventory (enum ddf_kind).}
-      - {name: peril_type,       type: varchar(12),  nullable: false, description: riverine | coastal | compound.}
-      - {name: occupancy_type,   type: varchar(16),  nullable: true,  description: Occupancy the DDF applies to.}
-      - {name: foundation_class, type: varchar(24),  nullable: true,  description: Foundation class the DDF applies to.}
-      - {name: source_library,   type: varchar(64),  nullable: false, description: Library of origin (e.g. OpenHazus, USACE, FIA).}
-      - {name: version_id,       type: bigint,       fk: versioning.version_id, nullable: false, description: Version/lineage of this DDF.}
-
-  ddf_uncertainty:
-    domain: ddf
-    storage: postgres
-    grain: One row per (ddf, depth) percentile envelope.
-    description: >
-      Makes the DDF itself a distribution. Stores per-depth central tendency and
-      percentile spread so a realization can draw a DDF percentile rather than
-      using a single mean curve.
-    columns:
-      - {name: ddf_unc_id,   type: bigint,  pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: ddf_id,       type: bigint,  fk: ddf_library.ddf_id, nullable: false, description: Parent DDF.}
-      - {name: depth_ft,     type: real,    nullable: false, description: Flood depth relative to first floor, feet.}
-      - {name: damage_mean,  type: real,    nullable: false, description: "Mean damage ratio in [0,1] at this depth."}
-      - {name: damage_p10,   type: real,    nullable: true,  description: 10th percentile damage ratio.}
-      - {name: damage_p50,   type: real,    nullable: true,  description: Median damage ratio.}
-      - {name: damage_p90,   type: real,    nullable: true,  description: 90th percentile damage ratio.}
-      - {name: dist_family,  type: varchar(24), nullable: true, description: Optional parametric family of the damage-ratio spread.}
-      - {name: parameters,   type: jsonb,   nullable: true,  description: Optional parametric spread params at this depth.}
-
-# -----------------------------------------------------------------------------
-# DOMAIN E — REALIZATION & LOSS RESULTS  (ensemble scale)
-# -----------------------------------------------------------------------------
-  loss_realizations:
-    domain: realization_results
     storage: iceberg
-    grain: One row per (building x event/AEP x Monte Carlo draw).
+    grain: One row per structure per source inventory.
     description: >
-      Ensemble-scale table of per-draw sampled inputs and resulting losses.
-      Iceberg tier for billions of rows with partition pruning and time-travel.
-      Every row is reproducible from its seed + version pointers.
-    partitioned_by: [event_id, aep]
+      Universal (source-agnostic) building schema (ADR-universal-building-schema).
+      Every inventory, NSI included, maps onto these canonical columns
+      through a user-provided YAML source spec (tools/sources.py): renames,
+      Spark SQL expressions, code crosswalks, unit conversions, defaults.
+      Names follow the inland-consequences / sphere-core target fields; units
+      are US customary. Unmapped columns are NULL; source fields with no
+      column here are carried in source_attributes. Sources sit side by side,
+      scoped by source_ref, so one physical structure can appear once per
+      source — aggregates across sources double count. Geometry lives in the
+      `geometries` table. The primary key `building_id` is a hash of
+      (source_ref, source_record_id) for every source, so ids are stable
+      across re-ingests, releases, and spec changes. Loads MERGE a full
+      replacement of one source into a branch; other sources are untouched,
+      and earlier states stay readable through version tags
+      (ADR-versioning). Physical layout: partitioned by `state_fips`, sorted
+      by `census_block`; merge-on-read writes.
     columns:
-      - {name: realization_id,     type: bigint,  nullable: false, description: Draw identifier within the run.}
-      - {name: building_id,        type: bigint,  nullable: false, description: Structure (logical FK to buildings).}
-      - {name: run_id,             type: bigint,  nullable: false, description: Producing run (logical FK to run_catalog).}
-      - {name: event_id,           type: bigint,  nullable: true,  description: Event/scenario id, logical FK to events (partition key).}
-      - {name: aep,                type: real,    nullable: true,  description: Annual exceedance probability (partition key).}
-      - {name: seed,               type: bigint,  nullable: false, description: RNG seed for exact reproducibility.}
-      - {name: depth_in_structure, type: real,    nullable: false, description: Sampled depth in structure, feet.}
-      - {name: foundation_type,    type: varchar(24), nullable: false, description: Sampled/shuffled foundation class this draw.}
-      - {name: first_floor_height, type: real,    nullable: false, description: Sampled first-floor height, feet.}
-      - {name: ddf_percentile,     type: real,    nullable: false, description: "Sampled DDF percentile in [0,1]."}
-      - {name: bddf_id,            type: varchar(48), nullable: true, description: Building DDF applied.}
-      - {name: cddf_id,            type: varchar(48), nullable: true, description: Content DDF applied.}
-      - {name: iddf_id,            type: varchar(48), nullable: true, description: Inventory DDF applied.}
-      - {name: building_damage_percent, type: real, nullable: true, description: "Structure damage ratio in [0,1]."}
-      - {name: building_loss,      type: double,  nullable: true,  description: Structure loss, USD.}
-      - {name: content_loss,       type: double,  nullable: true,  description: Contents loss, USD.}
-      - {name: inventory_loss,     type: double,  nullable: true,  description: Inventory loss, USD.}
-      - {name: total_loss,         type: double,  nullable: true,  description: Sum of building+content+inventory loss, USD.}
+      - {name: building_id,           type: bigint,       pk: true, nullable: false, description: 'Stable primary key (unique, asserted in smoke tests): xxhash64(source_ref, source_record_id) with the sign bit set, so always negative.'}
+      - {name: source_ref,            type: varchar(64),  fk: sources.source_ref, nullable: false, description: 'Inventory the row came from (NSI, COUNTY-ASSESSOR, ...). Loads replace only their own source''s rows.'}
+      - {name: source_record_id,      type: varchar(128), nullable: false, description: 'Native id of the structure in its source (RQM-04), as text; integral ids without a decimal part (NSI: the fd_id). Unique per source_ref.'}
+      - {name: occupancy_type,        type: varchar(16),  nullable: false, description: 'Classification. Hazus occupancy class (enum occupancy_type; e.g. RES1, COM1, qualified RES1-1SNB).'}
+      - {name: damage_category,       type: varchar(16),  nullable: true,  description: 'Classification. Damage category (enum damage_category; RES, COM, IND, PUB, AGR).'}
+      - {name: general_building_type, type: varchar(8),   nullable: true,  description: 'Classification. General construction type (enum general_building_type; W, M, C, S, MH).'}
+      - {name: foundation_type,       type: varchar(8),   nullable: true,  description: 'Classification. Foundation type (enum foundation_type; S slab, C crawlspace, B basement, P pier, F fill, W solid wall, I pile).'}
+      - {name: number_stories,        type: real,         nullable: true,  description: 'Dimensions. Stories above grade (fractional allowed, e.g. 1.5).'}
+      - {name: area,                  type: double,       nullable: true,  description: 'Dimensions. Building floor area, square feet.'}
+      - {name: footprint_area,        type: double,       nullable: true,  description: 'Dimensions. Footprint area, square feet.'}
+      - {name: building_height,       type: real,         nullable: true,  description: 'Dimensions. Building height above grade, feet.'}
+      - {name: year_built,            type: smallint,     nullable: true,  description: 'Dimensions. Year built (or a representative year for the structure).'}
+      - {name: ground_elevation,      type: real,         nullable: true,  description: 'Elevations. Ground elevation at the structure, feet, in vertical_datum.'}
+      - {name: first_floor_height,    type: real,         nullable: true,  description: 'Elevations. First-floor height above adjacent grade, feet.'}
+      - {name: vertical_datum,        type: varchar(8),   nullable: true,  description: 'Elevations. Vertical datum of ground_elevation (enum vertical_datum).'}
+      - {name: building_cost,         type: double,       nullable: true,  description: 'Valuation. Structure value, USD, on value_basis.'}
+      - {name: content_cost,          type: double,       nullable: true,  description: 'Valuation. Contents value, USD, on value_basis.'}
+      - {name: inventory_cost,        type: double,       nullable: true,  description: 'Valuation. Business inventory value, USD, on value_basis.'}
+      - {name: vehicle_cost,          type: double,       nullable: true,  description: 'Valuation. Vehicle value attributed to the structure, USD.'}
+      - {name: value_basis,           type: varchar(16),  nullable: true,  description: 'Valuation. Basis of the cost columns (enum value_basis), e.g. depreciated for the public NSI, replacement for insurance schedules.'}
+      - {name: value_year,            type: smallint,     nullable: true,  description: 'Valuation. Price year of the cost columns.'}
+      - {name: census_block,          type: varchar(15),  nullable: true,  description: 'Location. Census block GEOID (15-digit FIPS) for community-level aggregation.'}
+      - {name: county_fips,           type: varchar(5),   nullable: true,  description: 'Location. 5-digit county FIPS; derived from census_block when the spec does not map it.'}
+      - {name: state_fips,            type: varchar(2),   nullable: true,  description: 'Location. 2-digit state FIPS; derived from census_block when the spec does not map it. Partition key.'}
+      - {name: street_address,        type: text,         nullable: true,  description: Location. Street address.}
+      - {name: city,                  type: text,         nullable: true,  description: Location. City or place name.}
+      - {name: zip_code,              type: varchar(10),  nullable: true,  description: Location. ZIP code.}
+      - {name: longitude,             type: double,       nullable: true,  description: 'Location. WGS84 longitude of the selected computation point; always derived at load (not mappable). Denormalized for query convenience.'}
+      - {name: latitude,              type: double,       nullable: true,  description: 'Location. WGS84 latitude of the selected computation point; always derived at load (not mappable).'}
+      - {name: ingested_at,           type: timestamp,    nullable: false, description: 'When this row was last written: its insert, or the last load or edit that changed it. Version history lives in Iceberg snapshots + inventory_versions.'}
 
-  mv_loss_summary:
-    domain: realization_results
+  geometries:
+    domain: inventory
     storage: iceberg
-    grain: One row per (building or community, event/AEP).
+    grain: One row per (source, building, representation, level of detail, alternate) geometric record.
     description: >
-      Materialized view pre-computing central tendency AND upper prediction
-      limits from loss_realizations. Rebuildable from source. Aggregation tier
-      where variance reduction for large-scale community analysis is realized.
+      First-class geometry registry (ADR-geometry preserved). Each row holds
+      one geometric representation of a building, stored as a native Iceberg
+      v3 GEOMETRY with a column-level CRS of EPSG:3857; input in other CRSs
+      is transformed. Every building has exactly one row with role='point',
+      purpose='computation', is_selected_for_export=true. Polygon sources
+      add a role='footprint' (lod 0), purpose='display' row, and 3D sources a
+      role='envelope_3d' (lod 1-3) row: MULTIPOLYGON Z surfaces, Z in meters
+      (ESRI MultiPatch, TIN, and PolyhedralSurface inputs are converted by
+      GDAL). The computation point of a polygon or 3D source is
+      ST_PointOnSurface of its 2D projection. A spec's `geometries:` list
+      adds further representations (other columns or layers joined by native
+      id), and geometry-only specs (attach_to) attach them to another
+      source's buildings (ADR-universal-building-schema). Logical
+      invariants: exactly one row per (building_id, purpose='computation')
+      has is_selected_for_export=true; lod fits the role; envelope_3d rows
+      have Z — enforced by the ingest and smoke tests (Iceberg does not
+      enforce UNIQUE). Component-level geometry and valid-time history are
+      deferred (ADR-nsi-minimal re-entry map). Versioned together with
+      buildings (same tag per version); a change to any non-computation
+      geometry is recorded in inventory_changes as geometry:<role>:lod<n>.
+      A reload never overwrites is_selected_for_export, deletes only its
+      own source's missing rows, and deletes rows from any source whose
+      building is gone. Physical layout: unpartitioned by default
+      (configurable via TableLayout in tools/ingest_nsi.py); merge-on-read
+      writes.
     columns:
-      - {name: summary_id,     type: bigint,  nullable: false, description: Surrogate key.}
-      - {name: agg_level,      type: varchar(16), nullable: false, description: 'building | census_block | community (enum agg_level).'}
-      - {name: agg_key,        type: varchar(32), nullable: false, description: Identifier at the aggregation level.}
-      - {name: event_id,       type: bigint,  nullable: true,  description: Event/scenario id.}
-      - {name: aep,            type: real,    nullable: true,  description: Annual exceedance probability.}
-      - {name: n_realizations, type: integer, nullable: false, description: Number of draws in the aggregate.}
-      - {name: loss_mean,      type: double,  nullable: false, description: Mean total loss, USD (central tendency).}
-      - {name: loss_median,    type: double,  nullable: true,  description: Median total loss, USD.}
-      - {name: loss_p90,       type: double,  nullable: true,  description: 90th percentile total loss (upper prediction limit).}
-      - {name: loss_p95,       type: double,  nullable: true,  description: 95th percentile total loss (upper prediction limit).}
-      - {name: loss_cv,        type: real,    nullable: true,  description: Coefficient of variation (variance diagnostic).}
-      - {name: aal,            type: double,  nullable: true,  description: Average annualized loss across AEPs, USD.}
-      - {name: run_id,         type: bigint,  nullable: false, description: Producing run for provenance.}
+      - {name: geometry_id,            type: bigint,       pk: true, nullable: false, description: 'Stable primary key: xxhash64 of the natural key (source_ref, building_id, role, purpose, lod, alt_group_key), so a geometry keeps its id across re-ingests and selection changes. The ingest refuses a write whose id collides with a different natural key.'}
+      - {name: building_id,            type: bigint,       fk: buildings.building_id, nullable: false, description: Parent structure (logical FK; cascade behavior enforced by the ingest contract).}
+      - {name: role,                   type: varchar(16),  nullable: false, description: 'Geometry role (enum geometry_role): point | footprint | envelope_3d.'}
+      - {name: purpose,                type: varchar(16),  nullable: false, description: 'Why this representation exists (enum geometry_purpose): computation | hazard_sampling | display | qc.'}
+      - {name: lod,                    type: smallint,     nullable: false, description: 'CityGML-style level of detail: 0 for points and footprints, 1 (block), 2 (roof shapes), or 3 (detailed) for envelope_3d.'}
+      - {name: is_selected_for_export, type: boolean,      nullable: false, description: Exactly one TRUE per (building_id, purpose='computation') at any time (logical invariant; asserted in smoke tests).}
+      - {name: alt_group_key,          type: varchar(64),  nullable: true,  description: Groups competing alternates at the same (building_id, role) — e.g., two footprints from different sources share a key.}
+      - {name: source_ref,             type: varchar(64),  nullable: true,  description: 'Source that wrote the geometry: its sources.source_ref (the building''s own source, or a geometry-only source attached to it), or <source_ref>:<subcode> when the spec names a subcode column (NSI:P, NSI:H). Part of the geometry_id natural key.'}
+      - {name: crs,                    type: varchar(16),  nullable: false, description: 'EPSG string for this row''s geometry; must equal the geom column CRS (EPSG:3857), so alternates are reprojected on load.'}
+      - {name: geom,                   type: geometry,     nullable: false, description: 'Native Iceberg v3 GEOMETRY(EPSG:3857); Point for role=''point'', Polygon/MultiPolygon for role=''footprint'', Polygon/MultiPolygon Z (Z in meters) for role=''envelope_3d''. Sedona reads it via ST_GeomFromWKB(spark_st_asbinary(geom)).'}
+      - {name: ingested_at,            type: timestamp,    nullable: false, description: 'When this row was last written (insert, or a load that changed its point or CRS).'}
 
-# -----------------------------------------------------------------------------
-# DOMAIN F — PROVENANCE & VERSIONING  (versioning / provenance)
-# -----------------------------------------------------------------------------
-  run_catalog:
-    domain: provenance
-    storage: postgres
-    grain: One row per cloud-compute run.
+  source_attributes:
+    domain: inventory
+    storage: iceberg
+    grain: At most one row per building (buildings with at least one sidecar value).
     description: >
-      One row per run pairing an event/scenario with a model+config version.
+      Source-native fields that have no canonical buildings column (e.g. a
+      portfolio's policy term or premium, NSI's population and FIRM fields),
+      carried through
+      verbatim from the spec's `sidecar:` block (ADR-source-sidecar-attributes).
+      Keyed by buildings.building_id and written by the same scoped load as
+      buildings: a reload upserts the source's rows and deletes rows of its
+      buildings that are gone or have no sidecar value left; other sources
+      are never touched. A spec without a sidecar block writes no rows.
+      Versioned and branched with buildings (same tag per version); a commit
+      deletes rows whose building an edit removed. Physical layout:
+      partitioned by source_ref, sorted by building_id; merge-on-read
+      writes.
     columns:
-      - {name: run_id,       type: bigint,      pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: event_id,     type: bigint,      fk: events.event_id, nullable: true,  description: Event/scenario executed.}
-      - {name: manifest_id,  type: bigint,      fk: manifests.manifest_id, nullable: false, description: Software/config manifest used.}
-      - {name: run_type,     type: varchar(24), nullable: false, description: 'Kind of run: loss | sensitivity | calibration (enum run_type).'}
-      - {name: status,       type: varchar(16), nullable: false, description: queued|running|success|failed|superseded.}
-      - {name: n_realizations, type: integer,   nullable: true,  description: Monte Carlo draws requested.}
-      - {name: started_at,   type: timestamptz, nullable: true,  description: Run start time.}
-      - {name: finished_at,  type: timestamptz, nullable: true,  description: Run completion time.}
+      - {name: building_id,      type: bigint,      pk: true, fk: buildings.building_id, nullable: false, description: The building (1:1).}
+      - {name: source_ref,       type: varchar(64), fk: sources.source_ref, nullable: false, description: Equals buildings.source_ref of the same building.}
+      - {name: source_record_id, type: text,        nullable: true,  description: Native id of the structure in its source, denormalized from buildings.}
+      - {name: attributes,       type: 'map<varchar, varchar>', nullable: false, description: 'Sidecar output key -> CAST(source value AS STRING). A NULL source value leaves the key out (present means the source had a value). Read typed with the declared type in sources.sidecar_schema, e.g. CAST(attributes[''premium_usd''] AS DOUBLE).'}
+      - {name: ingested_at,      type: timestamp,   nullable: false, description: When the row was last written (insert, or a load that changed it).}
 
-  manifests:
-    domain: provenance
-    storage: postgres
-    grain: One row per software/config manifest.
+  building_lineage:
+    domain: inventory
+    storage: iceberg
+    grain: One row per building.
     description: >
-      Captures the exact software configuration (plugin names, versions,
-      distribution + DDF library versions) so a run is fully reconstructable.
+      Canonical-field lineage (ADR-source-sidecar-attributes): which load
+      (version) and which exact mapping spec produced each building's
+      buildings columns. Follow spec_sha256 to source_specs and read the
+      spec's `fields` rule for a column (from / expr / map / default) to
+      learn which source column populated it (tools/sidecar.py source_of).
+      Points at the last load that added or changed the building: a reload
+      rewrites only the rows of buildings whose buildings columns it changed
+      (compared against the pre-load snapshot), so a new spec reaches only
+      the buildings whose values it changes; edits do not rewrite it. Versioned
+      and branched with buildings; a commit deletes rows whose building an
+      edit removed. Physical layout: partitioned by source_ref, sorted by
+      building_id; merge-on-read writes.
     columns:
-      - {name: manifest_id,      type: bigint,       pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: engine_version,   type: varchar(32),  nullable: false, description: Sampling/consequence engine version.}
-      - {name: ddf_library_version, type: varchar(32), nullable: true, description: DDF library version pinned for the run.}
-      - {name: dist_ruleset_version, type: varchar(32), nullable: true, description: Attribute-distribution ruleset version.}
-      - {name: config,           type: jsonb,        nullable: true,  description: Full serialized run configuration.}
-      - {name: created_at,       type: timestamptz,  nullable: false, description: Manifest creation timestamp.}
+      - {name: building_id,         type: bigint,       pk: true, fk: buildings.building_id, nullable: false, description: The building (1:1).}
+      - {name: source_ref,          type: varchar(64),  fk: sources.source_ref, nullable: false, description: Equals buildings.source_ref of the same building.}
+      - {name: source_record_id,    type: text,         nullable: true,  description: Native id of the structure in its source, denormalized from buildings.}
+      - {name: source_version_name, type: varchar(100), fk: inventory_versions.version_name, nullable: true, description: 'Version of the last load that added or changed the building. A load given its version records it directly; otherwise the next commit on the branch fills it in.'}
+      - {name: spec_sha256,         type: varchar(64),  fk: source_specs.spec_sha256, nullable: false, description: The spec of the last load that added or changed the building; its fields block produced the buildings columns.}
+      - {name: ingested_at,         type: timestamp,    nullable: false, description: When the row was last written.}
 
-  run_logs:
-    domain: provenance
-    storage: postgres
-    grain: One row per run log pointer.
-    description: URI to full container/execution logs for a run.
-    columns:
-      - {name: log_id,   type: bigint,       pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: run_id,   type: bigint,       fk: run_catalog.run_id, nullable: false, description: Run the log belongs to.}
-      - {name: log_uri,  type: varchar(256), nullable: false, description: Object-store URI to full logs.}
-
-  versioning:
-    domain: provenance
-    storage: postgres
-    grain: One row per versioned entity snapshot.
+  sources:
+    domain: inventory
+    storage: iceberg
+    grain: One row per source inventory (dataset lineage).
     description: >
-      The "Versioning" standard applied to every distribution, PMF, DDF, and
-      inventory snapshot so downstream/third-party users can reference versions
-      and log extensions. Central lineage registry.
+      Registry of the inventories loaded into buildings (ADR-multi-source).
+      A source_ref names a dataset lineage (NSI, COUNTY-ASSESSOR, ...) that
+      stays the same across its releases; releases are told apart by version
+      name and inventory_versions.source_uri. Upserted from the source's YAML
+      mapping spec on every load, on main only (not versioned or branched),
+      and never deleted, so every version's buildings.source_ref values
+      resolve. Geometry-only sources (attach_to) are registered too.
     columns:
-      - {name: version_id,   type: bigint,       pk: true, nullable: false, description: Surrogate primary key.}
-      - {name: entity_type,  type: varchar(32),  nullable: false, description: 'Versioned entity kind (enum entity_type).'}
-      - {name: entity_ref,   type: varchar(64),  nullable: false, description: Natural/business key of the versioned entity.}
-      - {name: semver,       type: varchar(16),  nullable: false, description: Semantic version string (e.g. 1.2.0).}
-      - {name: parent_version_id, type: bigint,  fk: versioning.version_id, nullable: true, description: Lineage pointer to prior version.}
-      - {name: author,       type: varchar(64),  nullable: true,  description: Author/owner of the version.}
-      - {name: created_at,   type: timestamptz,  nullable: false, description: Version creation timestamp.}
+      - {name: source_ref,  type: varchar(64),  pk: true, nullable: false, description: 'Source identifier; upper-case letters, digits, ".", "_", "-" (starts with a letter or digit). No value is reserved: NSI is a source like any other.'}
+      - {name: source_name, type: varchar(200), nullable: false, description: Human-readable name.}
+      - {name: source_kind, type: varchar(32),  nullable: false, description: 'Enum source_kind: national_inventory, local_inventory, commercial_inventory, project_inventory, field_survey, remote_sensing, or other.'}
+      - {name: description, type: text,         nullable: true,  description: Free text.}
+      - {name: spec_sha256, type: varchar(64),  fk: source_specs.spec_sha256, nullable: true,  description: 'Canonical SHA-256 of the mapping spec last used to load the source (ADR-source-sidecar-attributes).'}
+      - {name: updated_at,  type: timestamp,    nullable: false, description: When the row was last written.}
+      - {name: sidecar_schema, type: 'map<varchar, varchar>', nullable: true, description: 'Sidecar output key -> declared type (string, double, bigint, boolean, timestamp, date) from the spec''s sidecar block; NULL if the source carries no sidecar fields.'}
+
+  source_specs:
+    domain: inventory
+    storage: iceberg
+    grain: One row per distinct mapping spec (by canonical hash).
+    description: >
+      Immutable registry of every YAML mapping spec a load has used
+      (ADR-source-sidecar-attributes). A spec is identified by spec_sha256,
+      the SHA-256 of its canonical JSON (keys sorted recursively, compact
+      separators), so reformatting the YAML keeps the hash and any semantic
+      change gives a new row. The canonical document itself is stored, so
+      "which source column produced buildings.building_cost for this
+      building?" is answerable from the warehouse alone (building_lineage ->
+      source_specs). Append-only, on main only (not versioned or branched),
+      never deleted. sha2(spec_document, 256) = spec_sha256 is checked by
+      versioning.check_consistency.
+    columns:
+      - {name: spec_sha256,   type: varchar(64),  pk: true, nullable: false, description: SHA-256 of spec_document.}
+      - {name: source_ref,    type: varchar(64),  fk: sources.source_ref, nullable: false, description: Source the spec was authored for.}
+      - {name: spec_uri,      type: text,         nullable: true,  description: 'Where the authored YAML lived when first registered (repo-relative or absolute path). Informational; spec_document is authoritative.'}
+      - {name: spec_document, type: text,         nullable: false, description: Canonical JSON of the spec (tools/sources.py canonical_document).}
+      - {name: registered_at, type: timestamp,    nullable: false, description: First time the spec was seen.}
+
+  inventory_versions:
+    domain: inventory
+    storage: iceberg
+    grain: One row per named inventory version.
+    description: >
+      Version registry (ADR-versioning). Each row names an immutable state of
+      the inventory: `version_name` is also an Iceberg tag on `buildings`,
+      `geometries`, `source_attributes`, and `building_lineage` pointing at
+      the recorded snapshots, so the version reads as
+      `SELECT … FROM rqm.inventory.buildings VERSION AS OF '<version_name>'`.
+      Records who committed it, why, from which input, on which branch, its
+      lineage (parent and merged versions), and change counts relative to the
+      parent. Written last when a version is committed, so a version exists
+      only once registered; a tag without a row is an incomplete commit.
+    columns:
+      - {name: version_name,           type: varchar(100), pk: true, nullable: false, description: 'Version name; also the Iceberg tag name. Letters, digits, ".", "_", "-".'}
+      - {name: parent_version,         type: varchar(100), fk: inventory_versions.version_name, nullable: true,  description: Version this one was derived from (NULL for a root load). For merges, the previous version of the target branch.}
+      - {name: merged_version,         type: varchar(100), fk: inventory_versions.version_name, nullable: true,  description: 'For kind=merge: the branch version merged in.'}
+      - {name: branch,                 type: varchar(100), nullable: false, description: Iceberg branch the version was committed on (main or a project branch).}
+      - {name: kind,                   type: varchar(16),  nullable: false, description: 'Enum version_kind: release, edit, or merge.'}
+      - {name: source_ref,             type: varchar(64),  fk: sources.source_ref, nullable: true, description: 'Source a release loaded (ADR-multi-source); NULL for edits and merges.'}
+      - {name: source_uri,             type: text,         nullable: true,  description: Input file loaded for the version (NULL for in-place edits and merges).}
+      - {name: source_sha256,          type: varchar(64),  nullable: true,  description: SHA-256 of the input file.}
+      - {name: editor,                 type: varchar(100), nullable: false, description: Who committed the version (RQM-16).}
+      - {name: reason,                 type: text,         nullable: true,  description: Why the version was committed (RQM-16).}
+      - {name: buildings_snapshot_id,  type: bigint,       nullable: false, description: Iceberg snapshot of buildings tagged with version_name.}
+      - {name: geometries_snapshot_id, type: bigint,       nullable: false, description: Iceberg snapshot of geometries tagged with version_name.}
+      - {name: source_attributes_snapshot_id, type: bigint, nullable: true, description: 'Iceberg snapshot of source_attributes tagged with version_name. Versions committed before the table existed point at its empty root snapshot (filled in by the schema migration).'}
+      - {name: building_lineage_snapshot_id,  type: bigint, nullable: true, description: 'Iceberg snapshot of building_lineage tagged with version_name (versions older than the table: its empty root snapshot).'}
+      - {name: n_buildings,            type: bigint,       nullable: false, description: Buildings in the version.}
+      - {name: n_added,                type: bigint,       nullable: false, description: Buildings added relative to parent_version (all of them for a root version).}
+      - {name: n_removed,              type: bigint,       nullable: false, description: Buildings removed relative to parent_version.}
+      - {name: n_changed,              type: bigint,       nullable: false, description: Buildings whose attributes or geometries changed relative to parent_version.}
+      - {name: created_at,             type: timestamp,    nullable: false, description: When the version was committed (record time).}
+
+  inventory_changes:
+    domain: inventory
+    storage: iceberg
+    grain: One row per (version, building) added, removed, or modified relative to the version's parent.
+    description: >
+      Per-building change log (ADR-versioning), attributed through
+      inventory_versions (editor, reason, created_at). Answers "which
+      versions changed building X, how, and who did it" without scanning
+      table history. Root versions have no rows; every building in them
+      counts as added. Counts per version equal the registry's n_added /
+      n_removed / n_changed.
+    columns:
+      - {name: version_name,    type: varchar(100),  pk: true, fk: inventory_versions.version_name, nullable: false, description: Version that made the change.}
+      - {name: building_id,     type: bigint,        pk: true, fk: buildings.building_id, nullable: false, description: Changed building (logical FK; a removed building is absent from the head but present in earlier versions).}
+      - {name: change_kind,     type: varchar(16),   nullable: false, description: 'Enum change_kind: added, removed, or modified.'}
+      - {name: changed_columns, type: 'varchar[]', nullable: true, description: 'For modified rows: the buildings columns that changed, geom when the selected computation geometry changed, and geometry:<role>:lod<n> for each other geometry of the building that was added, changed, or removed.'}

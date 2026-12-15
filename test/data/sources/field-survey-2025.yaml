@@ -1,0 +1,27 @@
+# Demo source spec: a field survey (synthetic; tools/synthetic_sources.py).
+# CSV with GPS lon / lat; a sparse mapping, so most buildings fields stay NULL.
+source_ref: FIELD-SURVEY-2025
+source_name: 2025 First-Floor Elevation Field Survey
+source_kind: field_survey
+description: >
+  Synthetic 2025 field campaign measuring first-floor height, foundation
+  type, and stories at a few hundred structures.
+input:
+  format: csv
+  crs: EPSG:4326
+  geometry: {kind: point, lon: LON, lat: LAT}
+id: {column: SURVEY_ID}
+fields:
+  occupancy_type:
+    from: USE_OBSERVED
+    map: {Residential: RES1, Commercial: COM1, Industrial: IND2}
+    default: RES1
+  damage_category:
+    from: USE_OBSERVED
+    map: {Residential: RES, Commercial: COM, Industrial: IND}
+  first_floor_height: FFH_FT
+  foundation_type:
+    from: FOUNDATION
+    map: {"Slab on grade": S, Crawlspace: C, Basement: B, "Pier/post": P}
+  number_stories: STORIES
+  census_block: BLOCK_GEOID

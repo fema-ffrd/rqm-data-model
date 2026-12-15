@@ -1,0 +1,21 @@
+# Demo source spec: a project inventory of planned structures (synthetic;
+# tools/synthetic_sources.py). Parquet with WKB points already in EPSG:3857.
+source_ref: PROJECT-RIVERBEND
+source_name: Riverbend Planned Development
+source_kind: project_inventory
+description: >
+  Synthetic planned subdivision (homes, townhomes, retail pads) evaluated
+  on a project branch before it is merged into main.
+input:
+  format: parquet
+  crs: EPSG:3857
+  geometry: {kind: point, column: geometry}
+id: {column: LOT_NO}
+fields:
+  occupancy_type: {from: USE, map: {SFR: RES1, TH: RES3A, RETAIL: COM1}}
+  damage_category: {from: USE, map: {SFR: RES, TH: RES, RETAIL: COM}}
+  building_cost: PLANNED_VALUE
+  first_floor_height: FIN_FLOOR_FT
+  foundation_type: FOUND
+  number_stories: STORIES
+  census_block: BLOCK_GEOID
