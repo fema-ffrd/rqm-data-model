@@ -12,8 +12,7 @@ A *version* is a named, immutable state of the inventory:
   to the parent version.
 
 Loads are MERGE upserts that fully replace one source's rows
-(`ingest_source.load_source`; `ingest_nsi.load_buildings` /
-`load_geometries` for NSI), so each Iceberg snapshot holds only the rows that
+(`ingest_source.load_source`), so each Iceberg snapshot holds only the rows that
 changed (merge-on-read deletion vectors) and every earlier version stays
 readable with `VERSION AS OF '<version>'`. Several sources sit side by side
 in the same tables (ADR-multi-source); diffs, merges, and branches key on
@@ -49,14 +48,15 @@ from ingest_nsi import (
     BUILDING_COMPARE_COLUMNS,
     BUILDINGS_COLUMNS,
     NAMESPACE,
-    NSI_SOURCE_REF,
     conform_buildings,
     ref_snapshot_id,
+    sedona_geom_sql,
     source_building_id_sql,
     table_name,
     validate_ref_name,
 )
 from ingest_source import get_source
+from profiles import ExportProfile, ProfileColumn, load_profile
 from pyspark.sql import DataFrame, Row, SparkSession
 from pyspark.sql import functions as F
 
@@ -93,6 +93,7 @@ GEOMETRY_COLUMNS: tuple[str, ...] = (
     "building_id",
     "role",
     "purpose",
+    "lod",
     "is_selected_for_export",
     "alt_group_key",
     "source_ref",
@@ -104,6 +105,7 @@ GEOMETRY_COMPARE_COLUMNS: list[str] = [
     "building_id",
     "role",
     "purpose",
+    "lod",
     "is_selected_for_export",
     "alt_group_key",
     "source_ref",
@@ -112,8 +114,11 @@ GEOMETRY_COMPARE_COLUMNS: list[str] = [
 ]
 
 # Building-level diff columns: every buildings attribute plus `geom`, the WKB
-# of the building's selected computation geometry.
+# of the building's selected computation geometry. A change to any other
+# geometry of the building is reported as `geometry:<role>:lod<n>`
+# (`geometry_changes`).
 DIFF_COLUMNS: list[str] = [*BUILDING_COMPARE_COLUMNS, "geom"]
+GEOMETRY_TOKEN_PREFIX = "geometry:"
 
 MANIFEST_NAME = "_rqm_version.json"
 # Sidecar files of an export; `_`-prefixed so Spark, pandas, and pyarrow
@@ -322,10 +327,10 @@ def table_at(
     """`table` as of an Iceberg snapshot id.
 
     Iceberg reads a snapshot with the schema it was written with, so
-    `buildings` snapshots from before the multi-source migration lack
-    `source_ref` / `source_record_id`; they are conformed to the current
-    columns (`ingest_nsi.conform_buildings`). A `snapshot_id` of None reads
-    as the empty table.
+    `buildings` snapshots taken before a later column was added lack it;
+    they are conformed to the current columns
+    (`ingest_nsi.conform_buildings`). A `snapshot_id` of None reads as the
+    empty table.
     """
     fq = _fq(catalog, table, namespace)
     if snapshot_id is None:
@@ -415,6 +420,32 @@ def _geometries_with_wkb(geometries: DataFrame) -> DataFrame:
     return geometries.withColumn("geom_wkb", F.expr("spark_st_asbinary(geom)"))
 
 
+def geometry_changes(old: DataFrame, new: DataFrame) -> DataFrame:
+    """Per building, the geometries other than the selected computation
+    geometry that were added, removed, or changed between two states of
+    `geometries`: `building_id`, `geometry_columns` (sorted
+    `geometry:<role>:lod<n>` tokens)."""
+
+    def others(df: DataFrame) -> DataFrame:
+        return _geometries_with_wkb(df).where(
+            "NOT (purpose = 'computation' AND is_selected_for_export)"
+        )
+
+    changes = row_changes(
+        others(old),
+        others(new),
+        "geometry_id",
+        GEOMETRY_COMPARE_COLUMNS,
+        keep=["building_id", "role", "lod"],
+    )
+    token = F.concat(
+        F.lit(GEOMETRY_TOKEN_PREFIX), "role", F.lit(":lod"), F.col("lod").cast("string")
+    )
+    return changes.groupBy("building_id").agg(
+        F.array_sort(F.collect_set(token)).alias("geometry_columns")
+    )
+
+
 def diff_snapshots(
     spark: SparkSession,
     catalog: str,
@@ -425,18 +456,52 @@ def diff_snapshots(
     """Building-level diff between two states given as snapshot ids per table.
 
     One row per building added, removed, or modified: `building_id`,
-    `change_kind`, and `changed_columns` (buildings columns that differ, plus
-    `geom` when the selected computation geometry changed). `ingested_at` is
-    ignored.
+    `change_kind`, and `changed_columns` (buildings columns that differ,
+    `geom` when the selected computation geometry changed, and
+    `geometry:<role>:lod<n>` for each other geometry of the building that
+    was added, changed, or removed, e.g. an attached 3D envelope).
+    `ingested_at` is ignored.
     """
 
-    def state(snaps: Snapshots) -> DataFrame:
-        return _with_computation_geom(
-            table_at(spark, catalog, "buildings", snaps["buildings"], namespace),
-            table_at(spark, catalog, "geometries", snaps["geometries"], namespace),
-        )
+    def buildings(snaps: Snapshots) -> DataFrame:
+        return table_at(spark, catalog, "buildings", snaps["buildings"], namespace)
 
-    return row_changes(state(old), state(new), "building_id", DIFF_COLUMNS)
+    def geometries(snaps: Snapshots) -> DataFrame:
+        return table_at(spark, catalog, "geometries", snaps["geometries"], namespace)
+
+    changes = row_changes(
+        _with_computation_geom(buildings(old), geometries(old)),
+        _with_computation_geom(buildings(new), geometries(new)),
+        "building_id",
+        DIFF_COLUMNS,
+    )
+    tokens = geometry_changes(geometries(old), geometries(new))
+    empty = F.array().cast("array<string>")
+    with_tokens = changes.join(tokens, "building_id", "left").select(
+        "building_id",
+        "change_kind",
+        F.when(
+            F.col("change_kind") == "modified",
+            F.concat(
+                F.col("changed_columns"), F.coalesce(F.col("geometry_columns"), empty)
+            ),
+        ).alias("changed_columns"),
+    )
+    kept = (
+        buildings(old)
+        .select("building_id")
+        .join(buildings(new).select("building_id"), "building_id")
+    )
+    geometry_only = (
+        tokens.join(kept, "building_id")
+        .join(changes.select("building_id"), "building_id", "left_anti")
+        .select(
+            "building_id",
+            F.lit("modified").alias("change_kind"),
+            F.col("geometry_columns").alias("changed_columns"),
+        )
+    )
+    return with_tokens.unionByName(geometry_only)
 
 
 def diff_versions(
@@ -647,88 +712,8 @@ def settle_sidecars(
         )
 
 
-def _backfill_nsi_lineage(
-    spark: SparkSession, catalog: str, branches: list[str], namespace: str
-) -> int:
-    """Best-effort lineage of the NSI buildings already on each branch.
-
-    The NSI rows were loaded by the built-in spec, so they point at its
-    current hash (registered in `source_specs`). Their version is the last
-    NSI release (`source_ref` NSI, or NULL for releases committed before
-    multi-source support) in the branch's history that added or modified
-    the building according to `inventory_changes`; buildings no later
-    release changed point at the earliest such release (a root load, which
-    records no change rows), else NULL (stamped by the branch's next
-    commit). Other sources' specs are not in the warehouse, so their
-    buildings get lineage on their next load. Returns the rows written.
-    """
-    from ingest_source import register_source, register_spec
-    from sources import nsi_spec
-
-    spec = nsi_spec()
-    buildings_fq = _fq(catalog, "buildings", namespace)
-    releases = [
-        r
-        for r in _registry(spark, catalog, namespace).collect()
-        if r["kind"] == "release"
-        and (r["source_ref"] == NSI_SOURCE_REF or r["source_ref"] is None)
-    ]
-    written = 0
-    for branch in branches:
-        head = ref_snapshot_id(spark, buildings_fq, branch)
-        if head is None:
-            continue
-        rows = conform_buildings(
-            spark.table(_fq(catalog, "buildings", namespace, branch))
-        ).where(F.col("source_ref") == NSI_SOURCE_REF)
-        if not rows.limit(1).count():
-            continue
-        if not written:
-            register_spec(spark, spec, catalog, namespace)
-            register_source(spark, spec, catalog, namespace)
-        history = set(_ancestry(spark, buildings_fq, head))
-        in_history = [r for r in releases if r["buildings_snapshot_id"] in history]
-        first = (
-            min(in_history, key=lambda r: r["created_at"])["version_name"]
-            if in_history
-            else None
-        )
-        names = [r["version_name"] for r in in_history]
-        last_changed = (
-            spark.table(_fq(catalog, "inventory_changes", namespace))
-            .where(
-                F.col("version_name").isin(names)
-                & F.col("change_kind").isin("added", "modified")
-            )
-            .join(
-                _registry(spark, catalog, namespace).select(
-                    "version_name", "created_at"
-                ),
-                "version_name",
-            )
-            .groupBy("building_id")
-            .agg(F.max_by("version_name", "created_at").alias("_last_changed"))
-        )
-        lineage = rows.join(last_changed, "building_id", "left").select(
-            "building_id",
-            "source_ref",
-            "source_record_id",
-            F.coalesce("_last_changed", F.lit(first).cast("string")).alias(
-                "source_version_name"
-            ),
-            F.lit(spec.sha256).alias("spec_sha256"),
-            F.current_timestamp().alias("ingested_at"),
-        )
-        lineage.writeTo(_fq(catalog, "building_lineage", namespace, branch)).append()
-        written += lineage.count()
-    return written
-
-
 def prepare_sidecar_tables(
-    spark: SparkSession,
-    catalog: str,
-    namespace: str = NAMESPACE,
-    created: Iterable[str] = (),
+    spark: SparkSession, catalog: str, namespace: str = NAMESPACE
 ) -> None:
     """Bring the versioned sidecar tables in line with buildings (idempotent).
 
@@ -736,9 +721,7 @@ def prepare_sidecar_tables(
     root snapshot, every branch `buildings` has (created at the root), and a
     tag for every registered version recorded before the table existed
     (pointing at the root, with the snapshot id filled in the registry), so
-    every version and branch is defined on every versioned table. When
-    `building_lineage` is in `created` (just created in a warehouse that may
-    hold data), the lineage of NSI buildings is backfilled.
+    every version and branch is defined on every versioned table.
     """
     roots: dict[str, int] = {}
     for table in SIDECAR_TABLES:
@@ -760,9 +743,6 @@ def prepare_sidecar_tables(
                     f"ALTER TABLE {fq} CREATE BRANCH `{branch}` "
                     f"AS OF VERSION {roots[table]}"
                 )
-
-    if "building_lineage" in set(created):
-        _backfill_nsi_lineage(spark, catalog, ["main", *branches], namespace)
 
     columns = {t: f"{t}_snapshot_id" for t in SIDECAR_TABLES}
     missing = (
@@ -1333,13 +1313,15 @@ def check_inventory_invariants(
     snapshots: Snapshots,
     namespace: str = NAMESPACE,
 ) -> list[str]:
-    """ADR-nsi-minimal rules 1, 2, and 7 (plus the geometry FK) and the
-    ADR-multi-source identity rules at one state.
+    """ADR-nsi-minimal rules 1, 2, 3 (for 3D surfaces), and 7 (plus the
+    geometry FK) and the identity rules of ADR-universal-building-schema at
+    one state.
 
     Every `source_ref` must be non-null and registered in `sources` (read at
-    the head of main; rows are never deleted). Rule 7 (`building_id =
-    fd_id`) applies to NSI rows; every other row's `building_id` must equal
-    the hash of (source_ref, source_record_id).
+    the head of main; rows are never deleted), and every row's
+    `building_id` must equal the hash of (source_ref, source_record_id).
+    Every geometry's `lod` must fit its role (0 for points and footprints,
+    1-3 for envelope_3d), and envelope_3d geometries must have Z.
 
     When `snapshots` includes the sidecar tables
     (ADR-source-sidecar-attributes): each `source_attributes` and
@@ -1411,12 +1393,15 @@ def check_inventory_invariants(
               (SELECT COUNT(*) - COUNT(DISTINCT building_id) FROM _rqm_check_b)
                 AS duplicate_ids,
               (SELECT COUNT(*) FROM _rqm_check_b
-                 WHERE source_ref = '{NSI_SOURCE_REF}' AND NOT (building_id <=> fd_id))
-                AS id_not_fd_id,
-              (SELECT COUNT(*) FROM _rqm_check_b
-                 WHERE source_ref <> '{NSI_SOURCE_REF}'
-                   AND NOT (building_id <=> {hashed_id}))
+                 WHERE NOT (building_id <=> {hashed_id}))
                 AS id_not_hash,
+              (SELECT COUNT(*) FROM _rqm_check_g
+                 WHERE NOT (CASE role WHEN 'envelope_3d' THEN lod BETWEEN 1 AND 3
+                                      ELSE lod = 0 END) OR lod IS NULL)
+                AS bad_lod,
+              (SELECT COUNT(*) FROM _rqm_check_g
+                 WHERE role = 'envelope_3d' AND ST_NDims({sedona_geom_sql()}) < 3)
+                AS flat_envelopes,
               (SELECT COUNT(*) FROM _rqm_check_b WHERE source_ref IS NULL)
                 AS null_source,
               (SELECT COUNT(*) FROM _rqm_check_b b LEFT ANTI JOIN _rqm_check_s s
@@ -1435,9 +1420,10 @@ def check_inventory_invariants(
         "no_point": "buildings without a selected computation point (rule 1)",
         "multi_selected": "buildings without exactly one selected computation geometry (rule 2)",
         "duplicate_ids": "duplicate building_id values (rule 7)",
-        "id_not_fd_id": "NSI buildings whose building_id differs from fd_id (rule 7)",
-        "id_not_hash": "non-NSI buildings whose building_id is not the hash of "
-        "(source_ref, source_record_id)",
+        "id_not_hash": "buildings whose building_id is not the hash of "
+        "(source_ref, source_record_id) (rule 7)",
+        "bad_lod": "geometries whose lod does not fit their role",
+        "flat_envelopes": "envelope_3d geometries without Z (rule 3)",
         "null_source": "buildings without a source_ref",
         "unregistered_source": "buildings whose source_ref is not in sources",
         "orphan_geometries": "geometries whose building is missing",
@@ -1608,6 +1594,85 @@ def version_export_frame(
     ).join(selected, "building_id", "left")
 
 
+def profile_frame(
+    spark: SparkSession,
+    catalog: str,
+    version: str,
+    canonical: DataFrame,
+    profile: ExportProfile,
+    namespace: str = NAMESPACE,
+) -> DataFrame:
+    """Project an export frame of `version` (`version_export_frame` rows,
+    possibly filtered) onto an export profile's columns, in profile order,
+    followed by its geometry columns (`profiles` module docstring)."""
+    frame = canonical
+    if profile.uses_sidecar:
+        attributes = read_version(
+            spark, catalog, version, "source_attributes", namespace
+        ).select("building_id", F.col("attributes").alias("_rqm_attributes"))
+        frame = frame.join(attributes, "building_id", "left")
+    out = profile.geometry
+    geom_cols: list = []
+    if out.format != "none":
+        if out.is_computation_point:
+            wkb = F.col("geom_wkb")
+        else:
+            rows = read_version(spark, catalog, version, "geometries", namespace).where(
+                (F.col("role") == out.role)
+                & (F.col("purpose") == out.purpose)
+                & (F.col("lod") == out.lod)
+            )
+            picked = rows.groupBy("building_id").agg(
+                F.min_by(F.expr("spark_st_asbinary(geom)"), "geometry_id").alias(
+                    "_rqm_profile_wkb"
+                )
+            )
+            frame = frame.join(picked, "building_id", "left")
+            wkb = F.col("_rqm_profile_wkb")
+        if out.format == "wkb":
+            geom_cols = [wkb.alias(out.column)]
+        else:
+            frame = frame.withColumn("_rqm_profile_out", wkb)
+            geom = "ST_GeomFromWKB(_rqm_profile_out)"
+            if out.format == "wkt":
+                geom_cols = [F.expr(f"ST_AsText({geom})").alias(out.column)]
+            else:
+                lonlat = f"ST_Transform({geom}, 'EPSG:3857', 'EPSG:4326')"
+                geom_cols = [
+                    F.expr(f"ST_X({lonlat})").alias(out.x),
+                    F.expr(f"ST_Y({lonlat})").alias(out.y),
+                ]
+
+    def value(column: ProfileColumn):
+        if column.expr is not None:
+            v = F.expr(column.expr)
+        elif column.sidecar is not None:
+            v = F.try_element_at("_rqm_attributes", F.lit(column.sidecar))
+        elif column.source is not None:
+            v = F.col(column.source)
+        else:
+            v = F.lit(None)
+        if column.mapping is not None:
+            code = F.trim(v.cast("string"))
+            mapped = F.lit(None)
+            for key, target in column.mapping.items():
+                mapped = F.when(code == F.lit(key.strip()), F.lit(target)).otherwise(
+                    mapped
+                )
+            v = mapped
+        if column.type is not None:
+            v = v.cast(column.type)
+        if column.default is not None:
+            default = F.lit(column.default)
+            v = F.coalesce(v, default.cast(column.type) if column.type else default)
+        return v.alias(column.name)
+
+    # The joins above do not keep the input order; export by building_id.
+    return frame.orderBy("building_id").select(
+        *[value(c) for c in profile.columns], *geom_cols
+    )
+
+
 def write_export_manifest(
     spark: SparkSession,
     catalog: str,
@@ -1663,13 +1728,21 @@ def export_version(
     sources: Iterable[str] | None = None,
     include_sidecar: bool | None = None,
     include_lineage: bool = True,
+    profile: str | Path | ExportProfile | None = None,
     namespace: str = NAMESPACE,
 ) -> dict:
     """Export `version` as one parquet file plus a pinning manifest.
 
+    Without a `profile`, the data holds every canonical buildings column
+    plus `geom_wkb` / `geom_crs` (the selected computation geometry). With
+    one (a bundled profile name such as `inland-consequences` or `nsi-2022`,
+    a profile YAML path, or a parsed `profiles.ExportProfile`), the rows are
+    projected onto the profile's columns and geometry, and the manifest
+    records the profile's name and hash.
+
     `sources` keeps only buildings of those registered `source_ref`s, and
     `where` is an optional SQL filter on the export columns (e.g.
-    `"cbfips LIKE '48113%'"`). Sources are side by side, so one structure
+    `"county_fips = '48113'"`). Sources are side by side, so one structure
     can appear once per source; select sources explicitly for aggregates
     that must not double count. The data is read at the version's
     snapshots, so exporting the same version again later gives the same rows
@@ -1690,17 +1763,24 @@ def export_version(
             raise ValueError("sources must name at least one source")
         for ref in selected:
             get_source(spark, catalog, ref, namespace)
+    if profile is not None and not isinstance(profile, ExportProfile):
+        profile = load_profile(profile)
     frame = version_export_frame(spark, catalog, version, namespace)
     if selected is not None:
         frame = frame.where(F.col("source_ref").isin(selected))
     if where:
         frame = frame.where(where)
+    frame = frame.orderBy("building_id")
+    written = (
+        frame
+        if profile is None
+        else profile_frame(spark, catalog, version, frame, profile, namespace)
+    )
     out = Path(out_dir)
-    frame.orderBy("building_id").coalesce(1).write.mode("overwrite").parquet(str(out))
-    exported = spark.read.parquet(str(out))
+    written.coalesce(1).write.mode("overwrite").parquet(str(out))
     per_source = {
         r["source_ref"]: r["count"]
-        for r in exported.groupBy("source_ref").count().orderBy("source_ref").collect()
+        for r in frame.groupBy("source_ref").count().orderBy("source_ref").collect()
     }
     registry = {
         r["source_ref"]: r
@@ -1719,8 +1799,10 @@ def export_version(
         "filter": where,
         "sources": selected,
         "rows_by_source": per_source,
+        "profile": None if profile is None else profile.name,
+        "profile_sha256": None if profile is None else profile.sha256,
     }
-    ids = exported.select("building_id")
+    ids = frame.select("building_id")
     if include_sidecar:
         attributes = read_version(
             spark, catalog, version, "source_attributes", namespace
@@ -1825,9 +1907,29 @@ def file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def building_ids_for(
+    spark: SparkSession, source_ref: str, record_ids: Iterable[object]
+) -> dict[str, int]:
+    """`building_id` of each native id of a source (ADR-universal-building-schema:
+    the hash of the source_ref and the id as text), keyed by the id as text."""
+    ids = sorted({str(i) for i in record_ids})
+    if not ids:
+        return {}
+    rows = spark.sql(
+        "SELECT rid, "
+        + source_building_id_sql(":ref", "rid")
+        + " AS building_id FROM (SELECT explode(:ids) AS rid)",
+        args={"ref": source_ref, "ids": ids},
+    ).collect()
+    return {r["rid"]: r["building_id"] for r in rows}
+
+
 @dataclass(frozen=True)
 class NsiEdits:
-    """What `make_modified_nsi` changed, keyed by `fd_id` (= building_id)."""
+    """What `make_modified_nsi` changed, keyed by NSI `fd_id` (the
+    `source_record_id`; `building_ids_for` gives the `building_id`s).
+    `changed_columns` names the canonical columns the edits change when the
+    copy is loaded with `test/data/sources/nsi-2022-public.yaml`."""
 
     removed: tuple[int, ...]
     attribute_edits: dict[int, tuple[str, ...]]
@@ -1934,7 +2036,9 @@ def make_modified_nsi(
     )
     for i, row in enumerate(attr):
         attribute_edits[int(fd_id[row])] = (
-            ("found_ht", "val_struct") if i % 2 == 0 else ("found_ht",)
+            ("first_floor_height", "building_cost")
+            if i % 2 == 0
+            else ("first_floor_height",)
         )
 
     table = set_points(table, mv, move_m)
@@ -1953,7 +2057,7 @@ def make_modified_nsi(
     moved = tuple(int(fd_id[r]) for r in mv)
     changed_columns = {
         **attribute_edits,
-        **{i: ("x", "y", "geom") for i in moved},
+        **{i: ("longitude", "latitude", "geom") for i in moved},
     }
     return NsiEdits(
         removed=tuple(int(fd_id[r]) for r in rm),

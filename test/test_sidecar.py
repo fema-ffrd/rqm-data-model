@@ -1,8 +1,9 @@
 """Reader helpers for sidecar attributes and lineage (tools/sidecar.py;
 ADR-source-sidecar-attributes).
 
-A small NSI slice (`s1`) and the synthetic Milliman portfolio (`s2`, a
-source with a `sidecar:` block) are loaded into their own scratch warehouse
+A small NSI slice (`s1`, loaded through the NSI spec, whose `sidecar:` block
+keeps the NSI-only fields) and the synthetic Milliman portfolio (`s2`, a
+source with its own `sidecar:` block) are loaded into their own scratch warehouse
 (`test/warehouse-sidecar-pytest`, catalog `rqms`) in the session from
 conftest.py.
 """
@@ -18,6 +19,7 @@ import pytest
 
 TEST_DIR = Path(__file__).resolve().parent
 SPECS = TEST_DIR / "data" / "sources"
+NSI_SPEC = SPECS / "nsi-2022-public.yaml"
 WAREHOUSE = TEST_DIR / "warehouse-sidecar-pytest"
 CATALOG = "rqms"
 N_NSI = 300
@@ -28,8 +30,6 @@ pytest.importorskip("pyspark")
 from ingest_nsi import (  # type: ignore[import-not-found]
     SparkSettings,
     apply_schema,
-    load_buildings,
-    load_geometries,
     source_building_id_sql,
     spark_conf,
 )
@@ -39,7 +39,7 @@ from sidecar import (  # type: ignore[import-not-found]
     lineage_for,
     source_of,
 )
-from sources import load_spec, nsi_spec  # type: ignore[import-not-found]
+from sources import load_spec  # type: ignore[import-not-found]
 from synthetic_sources import make_milliman_portfolio  # type: ignore[import-not-found]
 from versioning import commit_version  # type: ignore[import-not-found]
 
@@ -61,16 +61,19 @@ def s(spark_session, nsi_parquet: Path, tmp_path_factory):
     work = tmp_path_factory.mktemp("sidecar")
     nsi = work / "nsi.parquet"
     pq.write_table(pq.read_table(nsi_parquet).slice(0, N_NSI), nsi)
-    load_buildings(spark, nsi, CATALOG, version="s1")
-    load_geometries(spark, nsi, CATALOG)
+    nsi_spec = load_spec(NSI_SPEC)
+    load_source(spark, nsi_spec, nsi, CATALOG, version="s1")
     commit_version(spark, CATALOG, "s1", editor="pytest", source_ref="NSI")
+    nsi_raw = {str(r["fd_id"]): r for r in pq.read_table(nsi).to_pylist()}
 
     milliman = make_milliman_portfolio(nsi_parquet, work)
     spec = load_spec(SPECS / "milliman-2026q1.yaml")
     load_source(spark, spec, milliman.release1, CATALOG)  # stamped by the commit
     commit_version(spark, CATALOG, "s2", editor="pytest", source_ref=MILLIMAN)
     raw = {r["LOC_ID"]: r for r in pq.read_table(milliman.release1).to_pylist()}
-    return SimpleNamespace(spark=spark, spec=spec, raw=raw)
+    return SimpleNamespace(
+        spark=spark, spec=spec, raw=raw, nsi_spec=nsi_spec, nsi_raw=nsi_raw
+    )
 
 
 def milliman_id(s, loc_id: str) -> int:
@@ -91,12 +94,18 @@ def test_buildings_with_sidecar(s) -> None:
     for r in rows:
         by_source.setdefault(r["source_ref"], []).append(r)
     assert len(by_source["NSI"]) == N_NSI
-    assert all(r["attributes"] is None for r in by_source["NSI"])  # no sidecar
+    # The NSI spec keeps the NSI-only fields in the sidecar.
+    for r in by_source["NSI"]:
+        src = s.nsi_raw[r["source_record_id"]]
+        assert r["attributes"].keys() == s.nsi_spec.sidecar_schema.keys()
+        assert r["attributes"]["bid"] == src["bid"]
+        assert int(r["attributes"]["pop2amu65"]) == src["pop2amu65"]
+        assert r["building_cost"] == pytest.approx(src["val_struct"])
     assert len(by_source[MILLIMAN]) == len(s.raw)
     for r in by_source[MILLIMAN]:
         src = s.raw[r["source_record_id"]]
         assert r["attributes"]["agent_id"] == src["AGENT_ID"]
-        assert r["val_struct"] == pytest.approx(src["BLDG_RPL_COST"])
+        assert r["building_cost"] == pytest.approx(src["BLDG_RPL_COST"])
 
     only = buildings_with_sidecar(s.spark, CATALOG, "s1", MILLIMAN)
     assert only.count() == 0  # s1 predates the Milliman load
@@ -111,11 +120,15 @@ def test_lineage_for(s) -> None:
     assert (row["source_ref"], row["source_record_id"]) == (MILLIMAN, loc)
     assert (row["source_version_name"], row["spec_sha256"]) == ("s2", s.spec.sha256)
     assert row["spec_document"] == s.spec.document
-    assert row["spec"]["fields"]["val_struct"] == {"from": "BLDG_RPL_COST"}
+    assert row["spec"]["fields"]["building_cost"] == {"from": "BLDG_RPL_COST"}
     assert row["spec_uri"] == "test/data/sources/milliman-2026q1.yaml"
 
     nsi = lineage_for(s.spark, CATALOG, nsi_id(s), version="s1")
-    assert (nsi["source_version_name"], nsi["spec_sha256"]) == ("s1", nsi_spec().sha256)
+    assert (nsi["source_version_name"], nsi["spec_sha256"]) == (
+        "s1",
+        s.nsi_spec.sha256,
+    )
+    assert nsi["spec_uri"] == "test/data/sources/nsi-2022-public.yaml"
     assert lineage_for(s.spark, CATALOG, milliman_id(s, loc), version="s1") is None
     assert lineage_for(s.spark, CATALOG, -1) is None
 
@@ -123,21 +136,22 @@ def test_lineage_for(s) -> None:
 def test_source_of(s) -> None:
     loc = sorted(s.raw)[1]
     building = milliman_id(s, loc)
-    found = source_of(s.spark, CATALOG, building, "val_struct")
+    found = source_of(s.spark, CATALOG, building, "building_cost")
     assert found["rule"] == {"from": "BLDG_RPL_COST"}
     assert found["source_columns"] == ["BLDG_RPL_COST"]
     assert (found["source_record_id"], found["spec_sha256"]) == (loc, s.spec.sha256)
 
-    occtype = source_of(s.spark, CATALOG, building, "occtype")
-    assert occtype["source_columns"] == ["OCCUPANCY"]
-    assert occtype["rule"]["default"] == "COM1" and "map" in occtype["rule"]
-    assert source_of(s.spark, CATALOG, building, "x")["rule"] is None
-    assert "computation point" in source_of(s.spark, CATALOG, building, "x")["note"]
-    assert source_of(s.spark, CATALOG, building, "fd_id")["note"].startswith("unmapped")
+    occupancy = source_of(s.spark, CATALOG, building, "occupancy_type")
+    assert occupancy["source_columns"] == ["OCCUPANCY"]
+    assert occupancy["rule"]["default"] == "COM1" and "map" in occupancy["rule"]
+    longitude = source_of(s.spark, CATALOG, building, "longitude")
+    assert longitude["rule"] is None and "computation point" in longitude["note"]
+    unmapped = source_of(s.spark, CATALOG, building, "street_address")
+    assert unmapped["note"].startswith("unmapped")
     record = source_of(s.spark, CATALOG, building, "source_record_id")
     assert "LOC_ID" in record["note"]
 
-    nsi = source_of(s.spark, CATALOG, nsi_id(s), "val_struct", version="s2")
-    assert nsi["source_columns"] == ["val_struct"]  # NSI's identity mapping
+    nsi = source_of(s.spark, CATALOG, nsi_id(s), "building_cost", version="s2")
+    assert nsi["source_columns"] == ["val_struct"]  # the NSI spec's mapping
     with pytest.raises(ValueError, match="not a buildings column"):
         source_of(s.spark, CATALOG, building, "premium_usd")

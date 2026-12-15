@@ -1,18 +1,23 @@
 # =============================================================================
-# Risk Quantification Methodology (RQM) Data Model — NSI-Minimal Edition
+# Risk Quantification Methodology (RQM) Data Model — Universal Building Schema
 # -----------------------------------------------------------------------------
-# A focused, loadable schema for a single National Structure Inventory (NSI)
-# parquet ingest, with first-class multiple-geometry support (ADR-geometry)
-# preserved so that additional footprint sources (Microsoft Building
-# Footprints, FEMA USA Structures) can be attached beside each NSI point
-# without a schema break.
+# A source-agnostic building inventory (data model 1.0,
+# ADR-universal-building-schema): every inventory — the National Structure
+# Inventory, assessor rolls, field surveys, commercial portfolios, footprint
+# and 3D-model collections — is normalized onto one canonical building schema
+# through a user-provided YAML spec. No source is privileged; a new NSI
+# release with renamed fields needs a new spec, not a schema change.
+# Canonical names follow the inland-consequences / sphere-core target fields;
+# units are US customary (feet, square feet, USD).
 #
-# Supersedes the hybrid data model's inventory / uncertainty / hazard / DDF /
-# realization / exports / provenance / versioning surface for v0.1. Re-entry
-# points for the deferred domains are documented in ADR-nsi-minimal.
+# First-class multiple geometries per building (ADR-geometry preserved):
+# points, 2D footprints, and 3D envelopes (MULTIPOLYGON Z surfaces), tagged
+# with a CityGML-style level of detail; geometry-only specs attach further
+# representations to another source's buildings.
 #
-# The previous full-coverage dictionary is preserved at data-dictionary-full.yaml
-# for reference; diff against that file to see exactly what was deferred.
+# The hybrid data model's full-coverage dictionary is preserved at
+# data-dictionary-full.yaml; deferred domains and their re-entry points are
+# documented in ADR-nsi-minimal.
 #
 # Storage tier:
 #   iceberg -> relational, versioned Iceberg (format-version 3) tables accessed
@@ -26,20 +31,18 @@
 # building_lineage), registered in inventory_versions, with per-building
 # changes in inventory_changes. Project inventories are Iceberg branches.
 #
-# Multiple sources (ADR-multi-source): NSI and other inventories (assessor
-# rolls, field surveys, project inventories, ...) sit side by side in
-# buildings, scoped by source_ref and registered in sources. The NSI field
-# set is the shared column schema; each source maps onto it with a YAML spec.
+# Multiple sources (ADR-multi-source): inventories sit side by side in
+# buildings, scoped by source_ref and registered in sources.
 #
 # Sidecar attributes and lineage (ADR-source-sidecar-attributes): source
-# fields with no buildings column are carried through into
+# fields with no canonical column are carried through into
 # source_attributes; building_lineage records which load and which spec
 # (registered by its canonical hash in source_specs) produced each building.
 # =============================================================================
 
 metadata:
-  model_name: Risk Quantification Methodology (RQM) Data Model — NSI Minimal
-  version: 0.5.0
+  model_name: Risk Quantification Methodology (RQM) Data Model — Universal Building Schema
+  version: 1.0.0
   companion_repo: fema-ffrd/inland-consequences
   storage_tiers: [iceberg]
   query_engine: Apache Sedona (Spark 4.1)
@@ -47,14 +50,16 @@ metadata:
 
 # -----------------------------------------------------------------------------
 # ENUMERATIONS
-# Inlined as varchar + CHECK/enum declaration. NSI already publishes stable
-# short codes; no lookup table buys anything until per-code metadata (RSMeans
-# rates, fragility curves) is needed — and adding a lookup is additive, not a
-# schema break.
+# Inlined as varchar + CHECK/enum declaration, storing the most granular codes
+# (coarser tool vocabularies, e.g. the inland SLAB / SHALLOW / BASEMENT / PILE
+# foundation types, are applied by export profiles). No lookup table buys
+# anything until per-code metadata (RSMeans rates, fragility curves) is
+# needed — and adding a lookup is additive, not a schema break.
 # -----------------------------------------------------------------------------
 enums:
-  occtype:
-    # HAZUS occupancy classes used by NSI; not exhaustive but covers v0.1.
+  occupancy_type:
+    # Hazus occupancy classes; qualified codes such as RES1-1SNB (stories,
+    # basement) are accepted for any listed base class.
     - RES1          # Single-family
     - RES2          # Mobile home
     - RES3A         # Multi-family 2 units
@@ -88,21 +93,40 @@ enums:
     - EDU1          # Schools
     - EDU2          # Colleges / universities
     - REL1          # Churches / non-profit
-  st_damcat:
+  damage_category:
     - RES           # Residential
     - COM           # Commercial
     - IND           # Industrial
     - PUB           # Public
     - AGR           # Agricultural
-  found_type:
+  general_building_type:
+    - W             # Wood
+    - M             # Masonry
+    - C             # Concrete
+    - S             # Steel
+    - MH            # Manufactured housing (NSI code H)
+  foundation_type:
     - S             # Slab on grade
     - C             # Crawlspace
     - B             # Basement
     - P             # Pier / post
-    - F             # Fill / elevated
+    - F             # Fill
+    - W             # Solid wall
+    - I             # Pile
+  vertical_datum:
+    - NAVD88
+    - NGVD29
+    - UNKNOWN
+  value_basis:
+    - replacement   # full replacement cost
+    - depreciated   # depreciated replacement cost (e.g. NSI public release)
+    - market
+    - assessed
+    - unknown
   geometry_role:
-    - point
-    - footprint
+    - point         # lod 0; the selected computation point is one
+    - footprint     # lod 0 polygon / multipolygon
+    - envelope_3d   # lod 1-3 MULTIPOLYGON Z surfaces (block, roof shapes, detailed)
   geometry_purpose:
     - computation
     - hazard_sampling
@@ -137,112 +161,95 @@ tables:
     storage: iceberg
     grain: One row per structure per source inventory.
     description: >
-      Flat inventory projection on the NSI field set. Every NSI parquet column
-      maps 1:1 to a column on this table, using NSI's native field names
-      (occtype, num_story, val_struct, pop2amu65, …) so queries line up with
-      the raw source. Other inventories map onto the same columns through a
-      YAML source spec (ADR-multi-source); their unmapped fields are NULL.
-      Sources sit side by side, scoped by source_ref, so one physical
-      structure can appear once per source — aggregates across sources
-      double count. Geometry lives in the `geometries` table (ADR-geometry
-      preserved). Component decomposition, attribute uncertainty specs,
-      hazard links, DDFs, loss realizations, export contracts, provenance
-      registry, and valid-time (bitemporal) history are deferred; re-entry
-      points are documented in ADR-nsi-minimal. The primary key `building_id`
-      is the NSI `fd_id` for NSI rows and a hash of (source_ref,
-      source_record_id) for every other source, so ids are stable across
-      re-ingests and versions. Loads MERGE a full replacement of one source
-      into a branch; other sources are untouched, and earlier states stay
-      readable through version tags (ADR-versioning). Physical layout: partitioned by state
-      (Iceberg `truncate(2, cbfips)`) and sorted by `cbfips`; merge-on-read
-      writes.
+      Universal (source-agnostic) building schema (ADR-universal-building-schema).
+      Every inventory, NSI included, maps onto these canonical columns
+      through a user-provided YAML source spec (tools/sources.py): renames,
+      Spark SQL expressions, code crosswalks, unit conversions, defaults.
+      Names follow the inland-consequences / sphere-core target fields; units
+      are US customary. Unmapped columns are NULL; source fields with no
+      column here are carried in source_attributes. Sources sit side by side,
+      scoped by source_ref, so one physical structure can appear once per
+      source — aggregates across sources double count. Geometry lives in the
+      `geometries` table. The primary key `building_id` is a hash of
+      (source_ref, source_record_id) for every source, so ids are stable
+      across re-ingests, releases, and spec changes. Loads MERGE a full
+      replacement of one source into a branch; other sources are untouched,
+      and earlier states stay readable through version tags
+      (ADR-versioning). Physical layout: partitioned by `state_fips`, sorted
+      by `census_block`; merge-on-read writes.
     columns:
-      - {name: building_id,  type: bigint,       pk: true, nullable: false, description: 'Stable primary key (unique, asserted in smoke tests). NSI rows: the fd_id. Other sources: xxhash64(source_ref, source_record_id) with the sign bit set, so always negative and never equal to an NSI id.'}
-      - {name: source_ref,   type: varchar(64),  fk: sources.source_ref, nullable: false, description: 'Inventory the row came from (NSI, COUNTY-ASSESSOR, ...). Loads replace only their own source''s rows. Rows written before the multi-source migration read as NSI.'}
-      - {name: source_record_id, type: varchar(128), nullable: true, description: 'Native id of the structure in its source (RQM-04), as a string; NSI: the fd_id. Unique per source_ref.'}
-      - {name: fd_id,        type: bigint,       nullable: true,  description: NSI structure id (external natural key; source of building_id for NSI rows; NULL for other sources unless they map it; logically UNIQUE where not null).}
-      - {name: bid,          type: varchar(32),  nullable: true,  description: 'NSI building id (UBID — Open Location Code plus extents, e.g. 8645XMJC+QG9-2-2-3-1).'}
-      - {name: usastrucid,   type: varchar(32),  nullable: true,  description: FEMA USA Structures id (joins to USAS footprint source).}
-      - {name: ftprntid,     type: varchar(64),  nullable: true,  description: Footprint id as reported by NSI (joins to geometries.source_ref when the footprint source is attached).}
-      - {name: ftprntsrc,    type: varchar(32),  nullable: true,  description: Footprint source tag (MSBF, USAS, ...).}
-      - {name: source,       type: varchar(32),  nullable: true,  description: 'NSI per-structure source code (e.g., P, H); geometries.source_ref is NSI-<source>.'}
-      - {name: occtype,      type: varchar(16),  nullable: false, description: Occupancy classification code (enum occtype; e.g., RES1, COM1).}
-      - {name: st_damcat,    type: varchar(16),  nullable: true,  description: Structure damage category (enum st_damcat; RES, COM, IND, PUB, AGR).}
-      - {name: bldgtype,     type: varchar(16),  nullable: true,  description: Construction class code (e.g., W1 wood light-frame, M1 masonry).}
-      - {name: num_story,    type: smallint,     nullable: true,  description: Story count.}
-      - {name: sqft,         type: double,       nullable: true,  description: Reported structure area, square feet.}
-      - {name: ftprntsqft,   type: double,       nullable: true,  description: Footprint-derived area, square feet (may differ from sqft for multi-story structures).}
-      - {name: bldheight,    type: real,         nullable: true,  description: Building height, feet.}
-      - {name: med_yr_blt,   type: smallint,     nullable: true,  description: Median year built for the structure (or its block/cohort).}
-      - {name: found_type,   type: varchar(16),  nullable: true,  description: Foundation type code (enum found_type; S slab, C crawlspace, B basement, P pier, F fill/elevated).}
-      - {name: found_ht,     type: real,         nullable: true,  description: First-floor height above adjacent grade, feet.}
-      - {name: val_struct,   type: double,       nullable: true,  description: Structure replacement value, USD.}
-      - {name: val_cont,     type: double,       nullable: true,  description: Contents replacement value, USD.}
-      - {name: val_vehic,    type: double,       nullable: true,  description: Vehicle value attributed to structure, USD.}
-      - {name: ornl_low,     type: double,       nullable: true,  description: ORNL low-value estimate, USD (alternate value basis).}
-      - {name: ornl_med,     type: double,       nullable: true,  description: ORNL median-value estimate, USD.}
-      - {name: ornl_hgh,     type: double,       nullable: true,  description: ORNL high-value estimate, USD.}
-      - {name: resunits,     type: real,         nullable: true,  description: Residential units contained in structure.}
-      - {name: novehprob,    type: real,         nullable: true,  description: Probability that the household has no vehicle.}
-      - {name: vehperunit,   type: real,         nullable: true,  description: Vehicles per residential unit.}
-      - {name: pop2amu65,    type: real,         nullable: true,  description: 2 AM population, under 65 years old.}
-      - {name: pop2amo65,    type: real,         nullable: true,  description: 2 AM population, 65 years old and over.}
-      - {name: pop2pmu65,    type: real,         nullable: true,  description: 2 PM population, under 65 years old.}
-      - {name: pop2pmo65,    type: real,         nullable: true,  description: 2 PM population, 65 years old and over.}
-      - {name: u65disable,   type: real,         nullable: true,  description: Under-65 disabled population attributed to structure.}
-      - {name: o65disable,   type: real,         nullable: true,  description: 65-and-over disabled population attributed to structure.}
-      - {name: students,     type: real,         nullable: true,  description: Student population attributed to structure.}
-      - {name: firmzone,     type: varchar(16),  nullable: true,  description: FIRM (Flood Insurance Rate Map) flood zone code.}
-      - {name: zone_sub,     type: varchar(16),  nullable: true,  description: FIRM zone subtype / qualifier.}
-      - {name: static_bfe,   type: real,         nullable: true,  description: Static base flood elevation, feet.}
-      - {name: ground_elv,   type: real,         nullable: true,  description: Ground elevation at structure, feet.}
-      - {name: grnd_elv_m,   type: real,         nullable: true,  description: Ground elevation at structure, meters.}
-      - {name: pctlowclr,    type: real,         nullable: true,  description: NSI pctlowclr indicator (percent low-clearance).}
-      - {name: fullrep,      type: real,         nullable: true,  description: NSI fullrep indicator (full-replacement flag or share).}
-      - {name: depindex,     type: real,         nullable: true,  description: NSI dependency index.}
-      - {name: creprcnt,     type: real,         nullable: true,  description: NSI community-resilience percent indicator.}
-      - {name: crerank,      type: real,         nullable: true,  description: 'NSI community-resilience rank (fractional, 0-1).'}
-      - {name: cbfips,       type: varchar(15),  nullable: true,  description: Census block GEOID (15-digit FIPS) for community-level aggregation.}
-      - {name: x,            type: double,       nullable: true,  description: 'Longitude (WGS84) of the structure point, as NSI publishes it; derived from the computation point for sources that do not map it. Denormalized for query convenience.'}
-      - {name: y,            type: double,       nullable: true,  description: 'Latitude (WGS84) of the structure point, as NSI publishes it; derived from the computation point for sources that do not map it. Denormalized for query convenience.'}
-      - {name: ingested_at,  type: timestamp,    nullable: false, description: 'When this row was last written: its insert, or the last load or edit that changed it. Version history lives in Iceberg snapshots + inventory_versions.'}
+      - {name: building_id,           type: bigint,       pk: true, nullable: false, description: 'Stable primary key (unique, asserted in smoke tests): xxhash64(source_ref, source_record_id) with the sign bit set, so always negative.'}
+      - {name: source_ref,            type: varchar(64),  fk: sources.source_ref, nullable: false, description: 'Inventory the row came from (NSI, COUNTY-ASSESSOR, ...). Loads replace only their own source''s rows.'}
+      - {name: source_record_id,      type: varchar(128), nullable: false, description: 'Native id of the structure in its source (RQM-04), as text; integral ids without a decimal part (NSI: the fd_id). Unique per source_ref.'}
+      - {name: occupancy_type,        type: varchar(16),  nullable: false, description: 'Classification. Hazus occupancy class (enum occupancy_type; e.g. RES1, COM1, qualified RES1-1SNB).'}
+      - {name: damage_category,       type: varchar(16),  nullable: true,  description: 'Classification. Damage category (enum damage_category; RES, COM, IND, PUB, AGR).'}
+      - {name: general_building_type, type: varchar(8),   nullable: true,  description: 'Classification. General construction type (enum general_building_type; W, M, C, S, MH).'}
+      - {name: foundation_type,       type: varchar(8),   nullable: true,  description: 'Classification. Foundation type (enum foundation_type; S slab, C crawlspace, B basement, P pier, F fill, W solid wall, I pile).'}
+      - {name: number_stories,        type: real,         nullable: true,  description: 'Dimensions. Stories above grade (fractional allowed, e.g. 1.5).'}
+      - {name: area,                  type: double,       nullable: true,  description: 'Dimensions. Building floor area, square feet.'}
+      - {name: footprint_area,        type: double,       nullable: true,  description: 'Dimensions. Footprint area, square feet.'}
+      - {name: building_height,       type: real,         nullable: true,  description: 'Dimensions. Building height above grade, feet.'}
+      - {name: year_built,            type: smallint,     nullable: true,  description: 'Dimensions. Year built (or a representative year for the structure).'}
+      - {name: ground_elevation,      type: real,         nullable: true,  description: 'Elevations. Ground elevation at the structure, feet, in vertical_datum.'}
+      - {name: first_floor_height,    type: real,         nullable: true,  description: 'Elevations. First-floor height above adjacent grade, feet.'}
+      - {name: vertical_datum,        type: varchar(8),   nullable: true,  description: 'Elevations. Vertical datum of ground_elevation (enum vertical_datum).'}
+      - {name: building_cost,         type: double,       nullable: true,  description: 'Valuation. Structure value, USD, on value_basis.'}
+      - {name: content_cost,          type: double,       nullable: true,  description: 'Valuation. Contents value, USD, on value_basis.'}
+      - {name: inventory_cost,        type: double,       nullable: true,  description: 'Valuation. Business inventory value, USD, on value_basis.'}
+      - {name: vehicle_cost,          type: double,       nullable: true,  description: 'Valuation. Vehicle value attributed to the structure, USD.'}
+      - {name: value_basis,           type: varchar(16),  nullable: true,  description: 'Valuation. Basis of the cost columns (enum value_basis), e.g. depreciated for the public NSI, replacement for insurance schedules.'}
+      - {name: value_year,            type: smallint,     nullable: true,  description: 'Valuation. Price year of the cost columns.'}
+      - {name: census_block,          type: varchar(15),  nullable: true,  description: 'Location. Census block GEOID (15-digit FIPS) for community-level aggregation.'}
+      - {name: county_fips,           type: varchar(5),   nullable: true,  description: 'Location. 5-digit county FIPS; derived from census_block when the spec does not map it.'}
+      - {name: state_fips,            type: varchar(2),   nullable: true,  description: 'Location. 2-digit state FIPS; derived from census_block when the spec does not map it. Partition key.'}
+      - {name: street_address,        type: text,         nullable: true,  description: Location. Street address.}
+      - {name: city,                  type: text,         nullable: true,  description: Location. City or place name.}
+      - {name: zip_code,              type: varchar(10),  nullable: true,  description: Location. ZIP code.}
+      - {name: longitude,             type: double,       nullable: true,  description: 'Location. WGS84 longitude of the selected computation point; always derived at load (not mappable). Denormalized for query convenience.'}
+      - {name: latitude,              type: double,       nullable: true,  description: 'Location. WGS84 latitude of the selected computation point; always derived at load (not mappable).'}
+      - {name: ingested_at,           type: timestamp,    nullable: false, description: 'When this row was last written: its insert, or the last load or edit that changed it. Version history lives in Iceberg snapshots + inventory_versions.'}
 
   geometries:
     domain: inventory
     storage: iceberg
-    grain: One row per (building, representation, alternate) geometric record.
+    grain: One row per (source, building, representation, level of detail, alternate) geometric record.
     description: >
       First-class geometry registry (ADR-geometry preserved). Each row holds
-      one geometric representation of a building. Every load produces
-      exactly one row per structure with role='point',
-      purpose='computation', is_selected_for_export=true (NSI: geom from the
-      parquet `shape` column), stored as a native Iceberg v3 GEOMETRY with a
-      column-level CRS of EPSG:3857; input in other CRSs is transformed.
-      Polygon sources add a role='footprint', purpose='display' row, and
-      their computation point is ST_PointOnSurface of the footprint
-      (ADR-multi-source). Alternate footprints (MSBF, USAS)
-      land as additional rows with role='footprint' and may flip the
-      selected flag via a separate selection migration. Logical invariant:
-      exactly one row per (building_id, purpose='computation') has
-      is_selected_for_export=true at any time — enforced by the ingest script
-      and smoke tests (Iceberg does not enforce UNIQUE). 3D roles,
-      component-level geometry, and valid-time history are deferred (see
-      ADR-nsi-minimal re-entry map). Versioned together with buildings
-      (same tag per version). A reload never overwrites
-      is_selected_for_export, deletes only its own source's missing rows,
-      and deletes rows from any source whose building is gone. Physical layout: unpartitioned
-      by default (configurable via TableLayout in tools/ingest_nsi.py);
-      merge-on-read writes.
+      one geometric representation of a building, stored as a native Iceberg
+      v3 GEOMETRY with a column-level CRS of EPSG:3857; input in other CRSs
+      is transformed. Every building has exactly one row with role='point',
+      purpose='computation', is_selected_for_export=true. Polygon sources
+      add a role='footprint' (lod 0), purpose='display' row, and 3D sources a
+      role='envelope_3d' (lod 1-3) row: MULTIPOLYGON Z surfaces, Z in meters
+      (ESRI MultiPatch, TIN, and PolyhedralSurface inputs are converted by
+      GDAL). The computation point of a polygon or 3D source is
+      ST_PointOnSurface of its 2D projection. A spec's `geometries:` list
+      adds further representations (other columns or layers joined by native
+      id), and geometry-only specs (attach_to) attach them to another
+      source's buildings (ADR-universal-building-schema). Logical
+      invariants: exactly one row per (building_id, purpose='computation')
+      has is_selected_for_export=true; lod fits the role; envelope_3d rows
+      have Z — enforced by the ingest and smoke tests (Iceberg does not
+      enforce UNIQUE). Component-level geometry and valid-time history are
+      deferred (ADR-nsi-minimal re-entry map). Versioned together with
+      buildings (same tag per version); a change to any non-computation
+      geometry is recorded in inventory_changes as geometry:<role>:lod<n>.
+      A reload never overwrites is_selected_for_export, deletes only its
+      own source's missing rows, and deletes rows from any source whose
+      building is gone. Physical layout: unpartitioned by default
+      (configurable via TableLayout in tools/ingest_nsi.py); merge-on-read
+      writes.
     columns:
-      - {name: geometry_id,            type: bigint,       pk: true, nullable: false, description: 'Stable primary key: xxhash64 of the natural key (source_ref, building_id, role, purpose, alt_group_key), so a geometry keeps its id across re-ingests and selection changes. The ingest refuses a write whose id collides with a different natural key.'}
+      - {name: geometry_id,            type: bigint,       pk: true, nullable: false, description: 'Stable primary key: xxhash64 of the natural key (source_ref, building_id, role, purpose, lod, alt_group_key), so a geometry keeps its id across re-ingests and selection changes. The ingest refuses a write whose id collides with a different natural key.'}
       - {name: building_id,            type: bigint,       fk: buildings.building_id, nullable: false, description: Parent structure (logical FK; cascade behavior enforced by the ingest contract).}
-      - {name: role,                   type: varchar(16),  nullable: false, description: 'Geometry role (enum geometry_role): point | footprint. 3D roles deferred.'}
+      - {name: role,                   type: varchar(16),  nullable: false, description: 'Geometry role (enum geometry_role): point | footprint | envelope_3d.'}
       - {name: purpose,                type: varchar(16),  nullable: false, description: 'Why this representation exists (enum geometry_purpose): computation | hazard_sampling | display | qc.'}
+      - {name: lod,                    type: smallint,     nullable: false, description: 'CityGML-style level of detail: 0 for points and footprints, 1 (block), 2 (roof shapes), or 3 (detailed) for envelope_3d.'}
       - {name: is_selected_for_export, type: boolean,      nullable: false, description: Exactly one TRUE per (building_id, purpose='computation') at any time (logical invariant; asserted in smoke tests).}
       - {name: alt_group_key,          type: varchar(64),  nullable: true,  description: Groups competing alternates at the same (building_id, role) — e.g., two footprints from different sources share a key.}
-      - {name: source_ref,             type: varchar(64),  nullable: true,  description: 'Source dataset that derived the geometry: the building''s sources.source_ref, or <source_ref>-<subcode> (NSI-P, NSI-H). Part of the geometry_id natural key.'}
+      - {name: source_ref,             type: varchar(64),  nullable: true,  description: 'Source that wrote the geometry: its sources.source_ref (the building''s own source, or a geometry-only source attached to it), or <source_ref>:<subcode> when the spec names a subcode column (NSI:P, NSI:H). Part of the geometry_id natural key.'}
       - {name: crs,                    type: varchar(16),  nullable: false, description: 'EPSG string for this row''s geometry; must equal the geom column CRS (EPSG:3857), so alternates are reprojected on load.'}
-      - {name: geom,                   type: geometry,     nullable: false, description: 'Native Iceberg v3 GEOMETRY(EPSG:3857); Point for role=''point'', Polygon/MultiPolygon for role=''footprint''. Sedona reads it via ST_GeomFromWKB(spark_st_asbinary(geom)).'}
+      - {name: geom,                   type: geometry,     nullable: false, description: 'Native Iceberg v3 GEOMETRY(EPSG:3857); Point for role=''point'', Polygon/MultiPolygon for role=''footprint'', Polygon/MultiPolygon Z (Z in meters) for role=''envelope_3d''. Sedona reads it via ST_GeomFromWKB(spark_st_asbinary(geom)).'}
       - {name: ingested_at,            type: timestamp,    nullable: false, description: 'When this row was last written (insert, or a load that changed its point or CRS).'}
 
   source_attributes:
@@ -250,8 +257,9 @@ tables:
     storage: iceberg
     grain: At most one row per building (buildings with at least one sidecar value).
     description: >
-      Source-native fields that have no buildings column (e.g. a portfolio's
-      policy term, agent, premium, construction class), carried through
+      Source-native fields that have no canonical buildings column (e.g. a
+      portfolio's policy term or premium, NSI's population and FIRM fields),
+      carried through
       verbatim from the spec's `sidecar:` block (ADR-source-sidecar-attributes).
       Keyed by buildings.building_id and written by the same scoped load as
       buildings: a reload upserts the source's rows and deletes rows of its
@@ -289,7 +297,7 @@ tables:
       - {name: building_id,         type: bigint,       pk: true, fk: buildings.building_id, nullable: false, description: The building (1:1).}
       - {name: source_ref,          type: varchar(64),  fk: sources.source_ref, nullable: false, description: Equals buildings.source_ref of the same building.}
       - {name: source_record_id,    type: text,         nullable: true,  description: Native id of the structure in its source, denormalized from buildings.}
-      - {name: source_version_name, type: varchar(100), fk: inventory_versions.version_name, nullable: true, description: 'Version of the last load that added or changed the building. A load given its version records it directly; otherwise the next commit on the branch fills it in. Migration backfill: the last NSI release in the branch history that added or modified the building (inventory_changes), else the root NSI release.'}
+      - {name: source_version_name, type: varchar(100), fk: inventory_versions.version_name, nullable: true, description: 'Version of the last load that added or changed the building. A load given its version records it directly; otherwise the next commit on the branch fills it in.'}
       - {name: spec_sha256,         type: varchar(64),  fk: source_specs.spec_sha256, nullable: false, description: The spec of the last load that added or changed the building; its fields block produced the buildings columns.}
       - {name: ingested_at,         type: timestamp,    nullable: false, description: When the row was last written.}
 
@@ -304,14 +312,13 @@ tables:
       name and inventory_versions.source_uri. Upserted from the source's YAML
       mapping spec on every load, on main only (not versioned or branched),
       and never deleted, so every version's buildings.source_ref values
-      resolve. The built-in NSI source is registered by the first NSI load
-      (or by the schema migration of a pre-existing warehouse).
+      resolve. Geometry-only sources (attach_to) are registered too.
     columns:
-      - {name: source_ref,  type: varchar(64),  pk: true, nullable: false, description: 'Source identifier; upper-case letters, digits, ".", "_", "-" (starts with a letter or digit). NSI is reserved for the built-in National Structure Inventory spec.'}
+      - {name: source_ref,  type: varchar(64),  pk: true, nullable: false, description: 'Source identifier; upper-case letters, digits, ".", "_", "-" (starts with a letter or digit). No value is reserved: NSI is a source like any other.'}
       - {name: source_name, type: varchar(200), nullable: false, description: Human-readable name.}
       - {name: source_kind, type: varchar(32),  nullable: false, description: 'Enum source_kind: national_inventory, local_inventory, commercial_inventory, project_inventory, field_survey, remote_sensing, or other.'}
       - {name: description, type: text,         nullable: true,  description: Free text.}
-      - {name: spec_sha256, type: varchar(64),  fk: source_specs.spec_sha256, nullable: true,  description: 'Canonical SHA-256 of the mapping spec last used to load the source (ADR-source-sidecar-attributes). Rows written before that migration hold the spec file''s hash until the source is reloaded.'}
+      - {name: spec_sha256, type: varchar(64),  fk: source_specs.spec_sha256, nullable: true,  description: 'Canonical SHA-256 of the mapping spec last used to load the source (ADR-source-sidecar-attributes).'}
       - {name: updated_at,  type: timestamp,    nullable: false, description: When the row was last written.}
       - {name: sidecar_schema, type: 'map<varchar, varchar>', nullable: true, description: 'Sidecar output key -> declared type (string, double, bigint, boolean, timestamp, date) from the spec''s sidecar block; NULL if the source carries no sidecar fields.'}
 
@@ -325,7 +332,7 @@ tables:
       the SHA-256 of its canonical JSON (keys sorted recursively, compact
       separators), so reformatting the YAML keeps the hash and any semantic
       change gives a new row. The canonical document itself is stored, so
-      "which source column produced buildings.val_struct for this
+      "which source column produced buildings.building_cost for this
       building?" is answerable from the warehouse alone (building_lineage ->
       source_specs). Append-only, on main only (not versioned or branched),
       never deleted. sha2(spec_document, 256) = spec_sha256 is checked by
@@ -357,7 +364,7 @@ tables:
       - {name: merged_version,         type: varchar(100), fk: inventory_versions.version_name, nullable: true,  description: 'For kind=merge: the branch version merged in.'}
       - {name: branch,                 type: varchar(100), nullable: false, description: Iceberg branch the version was committed on (main or a project branch).}
       - {name: kind,                   type: varchar(16),  nullable: false, description: 'Enum version_kind: release, edit, or merge.'}
-      - {name: source_ref,             type: varchar(64),  fk: sources.source_ref, nullable: true, description: 'Source a release loaded (ADR-multi-source); NULL for edits, merges, and versions committed before multi-source support.'}
+      - {name: source_ref,             type: varchar(64),  fk: sources.source_ref, nullable: true, description: 'Source a release loaded (ADR-multi-source); NULL for edits and merges.'}
       - {name: source_uri,             type: text,         nullable: true,  description: Input file loaded for the version (NULL for in-place edits and merges).}
       - {name: source_sha256,          type: varchar(64),  nullable: true,  description: SHA-256 of the input file.}
       - {name: editor,                 type: varchar(100), nullable: false, description: Who committed the version (RQM-16).}
@@ -369,7 +376,7 @@ tables:
       - {name: n_buildings,            type: bigint,       nullable: false, description: Buildings in the version.}
       - {name: n_added,                type: bigint,       nullable: false, description: Buildings added relative to parent_version (all of them for a root version).}
       - {name: n_removed,              type: bigint,       nullable: false, description: Buildings removed relative to parent_version.}
-      - {name: n_changed,              type: bigint,       nullable: false, description: Buildings whose attributes or selected computation geometry changed relative to parent_version.}
+      - {name: n_changed,              type: bigint,       nullable: false, description: Buildings whose attributes or geometries changed relative to parent_version.}
       - {name: created_at,             type: timestamp,    nullable: false, description: When the version was committed (record time).}
 
   inventory_changes:
@@ -387,4 +394,4 @@ tables:
       - {name: version_name,    type: varchar(100),  pk: true, fk: inventory_versions.version_name, nullable: false, description: Version that made the change.}
       - {name: building_id,     type: bigint,        pk: true, fk: buildings.building_id, nullable: false, description: Changed building (logical FK; a removed building is absent from the head but present in earlier versions).}
       - {name: change_kind,     type: varchar(16),   nullable: false, description: 'Enum change_kind: added, removed, or modified.'}
-      - {name: changed_columns, type: 'varchar[]', nullable: true, description: 'For modified rows: the buildings columns that changed, plus geom when the selected computation geometry changed.'}
+      - {name: changed_columns, type: 'varchar[]', nullable: true, description: 'For modified rows: the buildings columns that changed, geom when the selected computation geometry changed, and geometry:<role>:lod<n> for each other geometry of the building that was added, changed, or removed.'}

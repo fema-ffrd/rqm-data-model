@@ -1,8 +1,10 @@
 """Integration tests for inventory versioning (ADR-versioning).
 
-A 5,000-structure slice of the NSI sample is loaded as version `v1`, then a
-modified copy from `make_modified_nsi` (removed, edited, moved, and added
-structures) as `v2`. Later tests branch, edit, and merge on top of those.
+A 5,000-structure slice of the NSI sample is loaded through the NSI spec
+(`test/data/sources/nsi-2022-public.yaml`) as version `v1`, then a modified
+copy from `make_modified_nsi` (removed, edited, moved, and added structures)
+as `v2`. `make_modified_nsi` reports its edits by NSI `fd_id`; the fixture
+converts them to `building_id`s. Later tests branch, edit, and merge on top of those.
 Tests run in file order and share one scratch warehouse
 (`test/warehouse-versioning-pytest`, catalog `rqmv`) in the session from
 conftest.py.
@@ -19,6 +21,7 @@ import pyarrow.parquet as pq
 import pytest
 
 TEST_DIR = Path(__file__).resolve().parent
+NSI_SPEC = TEST_DIR / "data" / "sources" / "nsi-2022-public.yaml"
 WAREHOUSE = TEST_DIR / "warehouse-versioning-pytest"
 CATALOG = "rqmv"
 N_ROWS = 5000
@@ -30,14 +33,15 @@ from ingest_nsi import (  # type: ignore[import-not-found]
     SparkSettings,
     apply_schema,
     geometry_id_expr,
-    load_buildings,
-    load_geometries,
     spark_conf,
     table_name,
 )
+from ingest_source import load_source  # type: ignore[import-not-found]
+from sources import load_spec  # type: ignore[import-not-found]
 from versioning import (  # type: ignore[import-not-found]
     MergeConflictError,
     building_history,
+    building_ids_for,
     changes_in_version,
     check_consistency,
     commit_version,
@@ -71,9 +75,10 @@ def add_catalog(spark, catalog: str, warehouse: Path) -> None:
 
 
 def load(v, parquet: Path, version: str | None = None, branch: str = "main", **kw):
-    """Load a parquet into `branch` and, if `version` is given, commit it."""
-    load_buildings(v.spark, parquet, CATALOG, branch=branch)
-    load_geometries(v.spark, parquet, CATALOG, branch=branch)
+    """Load an NSI parquet into `branch` and, if `version` is given, commit it."""
+    load_source(
+        v.spark, load_spec(NSI_SPEC), parquet, CATALOG, branch=branch, version=version
+    )
     if version is None:
         return None
     kw.setdefault("editor", "pytest")
@@ -82,6 +87,7 @@ def load(v, parquet: Path, version: str | None = None, branch: str = "main", **k
         CATALOG,
         version,
         branch=branch,
+        source_ref="NSI",
         source_uri=str(parquet),
         source_sha256=file_sha256(parquet),
         **kw,
@@ -109,6 +115,20 @@ def commit_edit(v, version: str, branch: str = "main", **kw):
     return commit_version(v.spark, CATALOG, version, branch=branch, kind="edit", **kw)
 
 
+def by_building_id(spark, edits) -> SimpleNamespace:
+    """`make_modified_nsi` edits (keyed by NSI fd_id) keyed by building_id."""
+    fd_ids = {*edits.removed, *edits.added, *edits.moved, *edits.changed_columns}
+    ids = {int(k): i for k, i in building_ids_for(spark, "NSI", fd_ids).items()}
+    return SimpleNamespace(
+        removed=tuple(ids[i] for i in edits.removed),
+        added=tuple(ids[i] for i in edits.added),
+        moved=tuple(ids[i] for i in edits.moved),
+        attribute_edits={ids[i]: c for i, c in edits.attribute_edits.items()},
+        changed_columns={ids[i]: c for i, c in edits.changed_columns.items()},
+        move_m=edits.move_m,
+    )
+
+
 @pytest.fixture(scope="module")
 def v(spark_session, nsi_parquet: Path, tmp_path_factory):
     spark = spark_session
@@ -122,10 +142,13 @@ def v(spark_session, nsi_parquet: Path, tmp_path_factory):
     pq.write_table(pq.read_table(nsi_parquet).slice(0, N_ROWS), v1)
     v2 = work / "v2.parquet"
     edits = make_modified_nsi(v1, v2, n_remove=20, n_attr=40, n_move=15, n_add=8)
-    ctx = SimpleNamespace(spark=spark, v1=v1, v2=v2, edits=edits, work=work)
+    ctx = SimpleNamespace(
+        spark=spark, v1=v1, v2=v2, edits=by_building_id(spark, edits), work=work
+    )
     load(ctx, v1, "v1", editor="alice", reason="initial NSI sample load")
     load(ctx, v2, "v2", editor="bob", reason="field survey corrections")
 
+    edits = ctx.edits
     touched = {*edits.removed, *edits.added, *edits.changed_columns}
     ids = sorted(
         r["building_id"]
@@ -167,17 +190,17 @@ def test_time_travel_reads_each_version(v) -> None:
     assert spark.table(t("buildings")).count() == n_v2
 
     gone = e.removed[0]
-    assert values(v, f"{t('buildings')} VERSION AS OF 'v1'", "occtype", [gone])
-    assert not values(v, t("buildings"), "occtype", [gone])
+    assert values(v, f"{t('buildings')} VERSION AS OF 'v1'", "occupancy_type", [gone])
+    assert not values(v, t("buildings"), "occupancy_type", [gone])
     assert not values(v, f"{t('geometries')} VERSION AS OF 'v2'", "crs", [gone])
 
     edited = next(iter(e.attribute_edits))
-    old = values(v, f"{t('buildings')} VERSION AS OF 'v1'", "found_ht", [edited])[
-        edited
-    ]
-    new = values(v, f"{t('buildings')} VERSION AS OF 'v2'", "found_ht", [edited])[
-        edited
-    ]
+    old = values(
+        v, f"{t('buildings')} VERSION AS OF 'v1'", "first_floor_height", [edited]
+    )[edited]
+    new = values(
+        v, f"{t('buildings')} VERSION AS OF 'v2'", "first_floor_height", [edited]
+    )[edited]
     assert new == pytest.approx(old + 1.0)
 
 
@@ -221,7 +244,7 @@ def test_diff_matches_the_edits(v) -> None:
         "removed": len(e.removed),
         "modified": len(e.changed_columns),
     }
-    assert summary["by_column"]["found_ht"] == len(e.attribute_edits)
+    assert summary["by_column"]["first_floor_height"] == len(e.attribute_edits)
     assert summary["by_column"]["geom"] == len(e.moved)
 
 
@@ -268,7 +291,7 @@ def test_building_history(v) -> None:
     moved = e.moved[0]
     assert history(moved) == [
         ("v1", "added", ()),
-        ("v2", "modified", ("x", "y", "geom")),
+        ("v2", "modified", ("longitude", "latitude", "geom")),
     ]
     assert history(e.removed[0]) == [("v1", "added", ()), ("v2", "removed", ())]
     assert history(e.added[0]) == [("v2", "added", ())]
@@ -294,21 +317,21 @@ def test_branch_isolation_and_fast_forward_merge(v) -> None:
     base = main_version(v)
     ids = v.untouched[0:5]
     create_branch(spark, CATALOG, "calib", base)
-    before = values(v, t("buildings"), "found_ht", ids)
+    before = values(v, t("buildings"), "first_floor_height", ids)
 
     spark.sql(
         f"UPDATE {t('buildings', 'calib')} "
-        f"SET found_ht = found_ht + 2, ingested_at = current_timestamp() "
+        f"SET first_floor_height = first_floor_height + 2, ingested_at = current_timestamp() "
         f"WHERE building_id IN ({', '.join(map(str, ids))})"
     )
-    assert values(v, t("buildings"), "found_ht", ids) == before
+    assert values(v, t("buildings"), "first_floor_height", ids) == before
     info = commit_edit(v, "calib-1", "calib", editor="carol", reason="FFE calibration")
     assert (info["parent_version"], info["branch"], info["n_changed"]) == (
         base,
         "calib",
         5,
     )
-    assert values(v, t("buildings"), "found_ht", ids) == before
+    assert values(v, t("buildings"), "first_floor_height", ids) == before
 
     merged = merge_branch(spark, CATALOG, "calib", version="v3", editor="dave")
     assert merged["mode"] == "fast-forward"
@@ -317,7 +340,7 @@ def test_branch_isolation_and_fast_forward_merge(v) -> None:
     assert head_snapshots(spark, CATALOG) == version_snapshots(
         spark, CATALOG, "calib-1"
     )
-    after = values(v, t("buildings"), "found_ht", ids)
+    after = values(v, t("buildings"), "first_floor_height", ids)
     assert after == {i: pytest.approx(before[i] + 2) for i in ids}
     drop_branch(spark, CATALOG, "calib")
     assert read_version(spark, CATALOG, "calib-1").count() > 0
@@ -332,7 +355,7 @@ def test_three_way_merge_applies_non_conflicting_edits(v) -> None:
     create_branch(spark, CATALOG, "scenario", base)
 
     spark.sql(
-        f"UPDATE {t('buildings', 'scenario')} SET found_ht = 9.5 "
+        f"UPDATE {t('buildings', 'scenario')} SET first_floor_height = 9.5 "
         f"WHERE building_id IN ({', '.join(map(str, branch_ids))})"
     )
     spark.sql(f"DELETE FROM {t('buildings', 'scenario')} WHERE building_id = {removed}")
@@ -342,7 +365,7 @@ def test_three_way_merge_applies_non_conflicting_edits(v) -> None:
     commit_edit(v, "scenario-1", "scenario", reason="demolition + elevation scenario")
 
     spark.sql(
-        f"UPDATE {t('buildings')} SET val_struct = 123456.0 "
+        f"UPDATE {t('buildings')} SET building_cost = 123456.0 "
         f"WHERE building_id IN ({', '.join(map(str, main_ids))})"
     )
     main_edit = commit_edit(v, "v4", reason="valuation update")
@@ -352,9 +375,13 @@ def test_three_way_merge_applies_non_conflicting_edits(v) -> None:
     assert merged["mode"] == "three-way"
     assert (merged["parent_version"], merged["merged_version"]) == ("v4", "scenario-1")
     assert (merged["n_changed"], merged["n_removed"], merged["n_added"]) == (5, 1, 0)
-    assert set(values(v, t("buildings"), "found_ht", branch_ids).values()) == {9.5}
-    assert set(values(v, t("buildings"), "val_struct", main_ids).values()) == {123456.0}
-    assert not values(v, t("buildings"), "fd_id", [removed])
+    assert set(
+        values(v, t("buildings"), "first_floor_height", branch_ids).values()
+    ) == {9.5}
+    assert set(values(v, t("buildings"), "building_cost", main_ids).values()) == {
+        123456.0
+    }
+    assert not values(v, t("buildings"), "source_record_id", [removed])
     assert not values(v, t("geometries"), "crs", [removed])
     assert check_consistency(spark, CATALOG) == []
 
@@ -364,11 +391,11 @@ def test_conflicting_merge_is_refused(v) -> None:
     building = v.untouched[16]
     create_branch(spark, CATALOG, "conflict", main_version(v))
     spark.sql(
-        f"UPDATE {t('buildings', 'conflict')} SET found_ht = 1.0 WHERE building_id = {building}"
+        f"UPDATE {t('buildings', 'conflict')} SET first_floor_height = 1.0 WHERE building_id = {building}"
     )
     commit_edit(v, "conflict-1", "conflict")
     spark.sql(
-        f"UPDATE {t('buildings')} SET val_struct = 1.0 WHERE building_id = {building}"
+        f"UPDATE {t('buildings')} SET building_cost = 1.0 WHERE building_id = {building}"
     )
     commit_edit(v, "v6")
     head = head_snapshots(spark, CATALOG)
@@ -380,9 +407,9 @@ def test_conflicting_merge_is_refused(v) -> None:
     assert conflict["building_id"] == building
     assert (conflict["source_change"], list(conflict["source_columns"])) == (
         "modified",
-        ["found_ht"],
+        ["first_floor_height"],
     )
-    assert list(conflict["target_columns"]) == ["val_struct"]
+    assert list(conflict["target_columns"]) == ["building_cost"]
     assert head_snapshots(spark, CATALOG) == head
     with pytest.raises(KeyError):
         get_version(spark, CATALOG, "v7")
@@ -394,17 +421,19 @@ def test_identical_changes_on_both_sides_merge_cleanly(v) -> None:
     create_branch(spark, CATALOG, "same-fix", main_version(v))
     spark.sql(
         f"UPDATE {t('buildings', 'same-fix')} "
-        f"SET found_ht = CASE WHEN building_id = {same} THEN 4.25 ELSE 3.0 END "
+        f"SET first_floor_height = CASE WHEN building_id = {same} THEN 4.25 ELSE 3.0 END "
         f"WHERE building_id IN ({same}, {branch_only})"
     )
     commit_edit(v, "same-fix-1", "same-fix", reason="reviewer A")
-    spark.sql(f"UPDATE {t('buildings')} SET found_ht = 4.25 WHERE building_id = {same}")
+    spark.sql(
+        f"UPDATE {t('buildings')} SET first_floor_height = 4.25 WHERE building_id = {same}"
+    )
     commit_edit(v, "v7", reason="reviewer B made the same fix")
 
     merged = merge_branch(spark, CATALOG, "same-fix", version="v8", editor="pytest")
     assert merged["mode"] == "three-way"
     assert (merged["parent_version"], merged["n_changed"]) == ("v7", 1)
-    assert values(v, t("buildings"), "found_ht", [same, branch_only]) == {
+    assert values(v, t("buildings"), "first_floor_height", [same, branch_only]) == {
         same: 4.25,
         branch_only: 3.0,
     }
@@ -417,7 +446,7 @@ def test_merge_requires_a_committed_branch(v) -> None:
     with pytest.raises(ValueError, match="no changes"):
         merge_branch(spark, CATALOG, "dirty", version="v-noop", editor="pytest")
     spark.sql(
-        f"UPDATE {t('buildings', 'dirty')} SET found_ht = 0 "
+        f"UPDATE {t('buildings', 'dirty')} SET first_floor_height = 0 "
         f"WHERE building_id = {v.untouched[17]}"
     )
     with pytest.raises(ValueError, match="uncommitted"):
@@ -448,8 +477,9 @@ def test_branch_reload_cascades_to_other_sources(v) -> None:
 
     head = v.work / "head.parquet"
     rows = read_version(spark, CATALOG, main_version(v)).count()
+    gone_fd_id = int(values(v, t("buildings"), "source_record_id", [gone])[gone])
     v2_table = pq.read_table(v.v2)
-    pq.write_table(v2_table.filter(pc.not_equal(v2_table["fd_id"], gone)), head)
+    pq.write_table(v2_table.filter(pc.not_equal(v2_table["fd_id"], gone_fd_id)), head)
     load(v, head, branch="footprints")
 
     msbf = spark.sql(
@@ -486,12 +516,18 @@ def test_export_is_pinned_to_its_version(v, tmp_path: Path) -> None:
     assert exported.where("geom_wkb IS NULL").count() == 0
 
     filtered = export_version(
-        spark, CATALOG, "v2", tmp_path / "export-res1", where="occtype LIKE 'RES1%'"
+        spark,
+        CATALOG,
+        "v2",
+        tmp_path / "export-res1",
+        where="occupancy_type LIKE 'RES1%'",
     )
-    expected = read_version(spark, CATALOG, "v2").where("occtype LIKE 'RES1%'").count()
+    expected = (
+        read_version(spark, CATALOG, "v2").where("occupancy_type LIKE 'RES1%'").count()
+    )
     assert (
         filtered["row_count"] == expected
-        and filtered["filter"] == "occtype LIKE 'RES1%'"
+        and filtered["filter"] == "occupancy_type LIKE 'RES1%'"
     )
 
 

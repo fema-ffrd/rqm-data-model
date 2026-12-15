@@ -4,6 +4,7 @@
 **Status:** Accepted
 **Date:** 2026-11-24
 **Builds on:** [ADR-multi-source](ADR-multi-source.md) (amends §3 and §4), [ADR-versioning](ADR-versioning.md)
+**Amended by:** [ADR-universal-building-schema](ADR-universal-building-schema.md) (the §7 NSI lineage backfill is removed: data model 1.0 is a clean break, and NSI lineage comes from its normal spec-driven load; the NSI spec now carries a `sidecar:` block for its non-canonical fields)
 **Implementation:** `tools/schema.sql`, `tools/sources.py`, `tools/ingest_source.py`, `tools/ingest_nsi.py`, `tools/versioning.py`, `tools/rqm_version.py`, `tools/sidecar.py`
 **Tests / demo:** `test/test_sources.py`, `test/test_multi_source.py`, `test/test_sidecar.py`, `notebooks/03_multi_source_demo.ipynb` §8 (synthetic Milliman-shaped portfolio from `tools/synthetic_sources.py`, spec `test/data/sources/milliman-2026q1.yaml`)
 **Plan:** [source-sidecar-attributes](../plans/source-sidecar-attributes.md)

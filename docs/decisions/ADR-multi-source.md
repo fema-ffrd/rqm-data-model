@@ -4,7 +4,7 @@
 **Status:** Accepted
 **Date:** 2026-11-11
 **Builds on:** [ADR-nsi-minimal](ADR-nsi-minimal.md) (amends validation rule 7), [ADR-versioning](ADR-versioning.md)
-**Amended by:** [ADR-source-sidecar-attributes](ADR-source-sidecar-attributes.md) (§1 lineage, §3 `spec_sha256` / `sidecar_schema`, §4 `sidecar:` block)
+**Amended by:** [ADR-source-sidecar-attributes](ADR-source-sidecar-attributes.md) (§1 lineage, §3 `spec_sha256` / `sidecar_schema`, §4 `sidecar:` block); [ADR-universal-building-schema](ADR-universal-building-schema.md) (§1 identity: every source gets hashed ids and nothing is reserved; §4 the canonical schema replaces the NSI field set, the built-in NSI spec is gone, and specs gain `unit:`, `geometries:`, and `attach_to`; §5 replaced by a clean break; `geometries.source_ref` subcodes use `:`)
 **Serves user stories:** RQM-04 (national, local, commercial, or project-specific inventories; keep each source's native identifier)
 **Implementation:** `tools/schema.sql`, `tools/sources.py`, `tools/sources/nsi.yaml`, `tools/ingest_source.py`, `tools/ingest_nsi.py`, `tools/versioning.py`, `tools/rqm_version.py`
 **Tests / demo:** `test/test_sources.py`, `test/test_multi_source.py`, `notebooks/03_multi_source_demo.ipynb` (synthetic sources from `tools/synthetic_sources.py`, specs in `test/data/sources/`)
@@ -19,6 +19,8 @@ RQM-04 asks for inventories from national, local, commercial, and project-specif
 ## Decision
 
 **Sources sit side by side in `buildings`, scoped by `source_ref`. The NSI field set is the shared column schema, and each source maps onto it through one declarative YAML spec.** There is no cross-source matching or conflation.
+
+> **Since data model 1.0 ([ADR-universal-building-schema](ADR-universal-building-schema.md)):** the shared column schema is the canonical universal building schema, not the NSI field set, and NSI is mapped onto it by a user-provided spec like every other source. The NSI-specific identity, reservation, built-in spec, and migration rules below (§1, §4, §5) are historical; side-by-side scoping, scoped loads, and the registry are unchanged.
 
 ### 1. Identity
 

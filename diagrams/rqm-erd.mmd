@@ -1,19 +1,24 @@
 %% =====================================================================
-%% Risk Quantification Methodology (RQM) Data Model — NSI-Minimal ERD
+%% Risk Quantification Methodology (RQM) Data Model — Universal Building Schema ERD
+%% (data model 1.0, ADR-universal-building-schema)
 %% Iceberg v3 tables in namespace rqm.inventory. Apache Sedona is the query engine.
 %% -
-%% buildings  : one row per structure per source inventory, on the NSI
-%%              field set (every NSI parquet column maps 1:1). Sources sit
+%% buildings  : one row per structure per source inventory, on the canonical
+%%              (source-agnostic) building schema. Every source, NSI included,
+%%              maps onto it through a user-provided YAML spec; sources sit
 %%              side by side, scoped by source_ref (ADR-multi-source).
 %% sources    : registry of loaded inventories (NSI, assessor rolls, ...).
 %% source_specs      : immutable registry of mapping specs by canonical hash.
-%% source_attributes : source fields with no buildings column (sidecar: block).
+%% source_attributes : source fields with no canonical column (sidecar: block).
 %% building_lineage  : version + spec that produced each building
 %%                     (ADR-source-sidecar-attributes).
-%% geometries : first-class multi-geometry attach (ADR-geometry preserved).
-%%              Point for role='point', Polygon/MultiPolygon for role='footprint'.
-%%              Every load creates one computation point per building;
-%%              polygon sources also add a display footprint.
+%% geometries : first-class multi-geometry (ADR-geometry preserved), tagged
+%%              with a CityGML-style lod: Point (role='point'),
+%%              Polygon/MultiPolygon (role='footprint', lod 0),
+%%              MULTIPOLYGON Z surfaces (role='envelope_3d', lod 1-3).
+%%              Every building has one selected computation point;
+%%              geometry-only sources attach representations to another
+%%              source's buildings.
 %% -
 %% inventory_versions : version registry. Each version_name is also an Iceberg
 %%                      tag on buildings, geometries, source_attributes, and
@@ -28,54 +33,35 @@
 erDiagram
 
   buildings {
-    bigint      building_id PK "NSI: fd_id; else hash(source_ref, source_record_id)"
+    bigint      building_id PK "hash(source_ref, source_record_id)"
     varchar     source_ref FK
     varchar     source_record_id
-    bigint      fd_id
-    varchar     bid
-    varchar     usastrucid
-    varchar     ftprntid
-    varchar     ftprntsrc
-    varchar     source
-    varchar     occtype
-    varchar     st_damcat
-    varchar     bldgtype
-    smallint    num_story
-    double      sqft
-    double      ftprntsqft
-    real        bldheight
-    smallint    med_yr_blt
-    varchar     found_type
-    real        found_ht
-    double      val_struct
-    double      val_cont
-    double      val_vehic
-    double      ornl_low
-    double      ornl_med
-    double      ornl_hgh
-    real        resunits
-    real        novehprob
-    real        vehperunit
-    real        pop2amu65
-    real        pop2amo65
-    real        pop2pmu65
-    real        pop2pmo65
-    real        u65disable
-    real        o65disable
-    real        students
-    varchar     firmzone
-    varchar     zone_sub
-    real        static_bfe
-    real        ground_elv
-    real        grnd_elv_m
-    real        pctlowclr
-    real        fullrep
-    real        depindex
-    real        creprcnt
-    real        crerank
-    varchar     cbfips
-    double      x
-    double      y
+    varchar     occupancy_type
+    varchar     damage_category
+    varchar     general_building_type
+    varchar     foundation_type
+    real        number_stories
+    double      area "sq ft"
+    double      footprint_area "sq ft"
+    real        building_height "ft"
+    smallint    year_built
+    real        ground_elevation "ft"
+    real        first_floor_height "ft"
+    varchar     vertical_datum
+    double      building_cost "USD"
+    double      content_cost "USD"
+    double      inventory_cost "USD"
+    double      vehicle_cost "USD"
+    varchar     value_basis
+    smallint    value_year
+    varchar     census_block
+    varchar     county_fips
+    varchar     state_fips
+    varchar     street_address
+    varchar     city
+    varchar     zip_code
+    double      longitude "derived, WGS84"
+    double      latitude "derived, WGS84"
     timestamp   ingested_at
   }
 
@@ -84,6 +70,7 @@ erDiagram
     bigint      building_id FK
     varchar     role
     varchar     purpose
+    smallint    lod
     boolean     is_selected_for_export
     varchar     alt_group_key
     varchar     source_ref

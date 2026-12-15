@@ -13,6 +13,7 @@ DEMOS = [
     "01_setup_demo.ipynb",
     "02_versioning_demo.ipynb",
     "03_multi_source_demo.ipynb",
+    "04_multi_geometry_demo.ipynb",
 ]
 SHARED_WAREHOUSE = 'WAREHOUSE = DATA_DIR / "warehouse-notebook"'
 

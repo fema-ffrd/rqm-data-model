@@ -6,6 +6,7 @@
 **Scope:** Inventory + geometry only; all other RQM domains deferred.
 **Serves user stories:** Ingest-and-query of the National Structure Inventory (NSI) with first-class multi-geometry attach for future building-footprint sources.
 **Supersedes:** n/a (new decision on `main`; see "Relation to the hybrid branch" below).
+**Superseded in part by:** [ADR-universal-building-schema](ADR-universal-building-schema.md) — since data model 1.0, `buildings` holds the canonical (source-agnostic) building schema rather than the NSI field set, NSI is loaded through a user-provided spec like any source, every `building_id` is a hash of (source_ref, native id), and `geometries` has an `lod` and an `envelope_3d` role. The validation rules below still hold with those amendments.
 
 ---
 
@@ -54,7 +55,7 @@ Logical invariants enforced by the ingest script (`tools/ingest_nsi.py`) and ass
 4. `crs` is a well-formed EPSG string (the NSI load sets `EPSG:3857`).
 5. `buildings.occtype` is non-null for every row (NSI always publishes it).
 6. The ingest's row count equals the NSI parquet's row count; the `geometries` row count equals the same number when only the NSI point source is loaded.
-7. `buildings.building_id` is unique, and for NSI rows (`source_ref = 'NSI'`) it equals `fd_id`. *Amended by [ADR-multi-source](ADR-multi-source.md):* rows from every other source have `building_id = xxhash64(source_ref, source_record_id)` with the sign bit set.
+7. `buildings.building_id` is unique, and for NSI rows (`source_ref = 'NSI'`) it equals `fd_id`. *Amended by [ADR-multi-source](ADR-multi-source.md):* rows from every other source have `building_id = xxhash64(source_ref, source_record_id)` with the sign bit set. *Amended by [ADR-universal-building-schema](ADR-universal-building-schema.md):* every row, NSI included, has the hashed id. Rule 3 also covers `envelope_3d` (Polygon/MultiPolygon with Z), and every geometry's `lod` fits its role.
 
 ## Alternatives considered
 
@@ -78,7 +79,7 @@ Nothing from the hybrid exploration is lost — the full dictionary and ERD sit 
 | Provenance registry | `prov_agent`, `prov_activity`, `source_registry`, `source_observation`, `adopted_value_link` | **Partly resolved by [ADR-multi-source](ADR-multi-source.md):** the `sources` registry and `buildings.source_ref` / `source_record_id` record which inventory every row came from. Still deferred: per-value provenance and adoption ([ADR-restricted-sources](ADR-restricted-sources.md), *Proposed*). |
 | Bitemporal identity + branching | `asset`, `asset_revision`, `inventory_branch`, `revision_log`, `versioning` | **Resolved by [ADR-versioning](ADR-versioning.md):** Iceberg tags and branches plus `inventory_versions` / `inventory_changes`. Non-NSI id schemes are resolved by [ADR-multi-source](ADR-multi-source.md) (hashed ids, no identity tables). Still deferred: valid time. |
 | Export contracts | `export_contract`, `export_product`, `export_lossiness_report` | Return as a separate `exports` domain; discriminator enum re-adds `'buildings'` and `'geometries'`. |
-| 3D geometry roles + component-level geometry | `geometries.role` 3D values, `geometries.component_id` | Role enum extends to include `envelope_3d` / `detailed_3d`; add an optional `component_id` FK once `building_components` lands. |
+| 3D geometry roles + component-level geometry | `geometries.role` 3D values, `geometries.component_id` | **3D roles resolved by [ADR-universal-building-schema](ADR-universal-building-schema.md):** `envelope_3d` with a CityGML-style `geometries.lod` (1–3). Still deferred: an optional `component_id` FK once `building_components` lands. |
 
 ## Relation to the hybrid branch
 

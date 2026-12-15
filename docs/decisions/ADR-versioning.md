@@ -4,6 +4,7 @@
 **Status:** Accepted
 **Date:** 2026-11-10
 **Builds on:** ADR-nsi-minimal (replaces its "Bitemporal identity + branching" deferral)
+**Amended by:** [ADR-universal-building-schema](ADR-universal-building-schema.md) (every `building_id` is a hash of (source_ref, native id); `inventory_changes.changed_columns` also records `geometry:<role>:lod<n>` for non-computation geometry changes; geometries are compared with their `lod`)
 **Serves user stories:** RQM-02, RQM-03, RQM-11, RQM-12, RQM-16
 **Implementation:** `tools/schema.sql`, `tools/ingest_nsi.py`, `tools/ingest_source.py`, `tools/versioning.py`, `tools/rqm_version.py`
 **Tests / demo:** `test/test_versioning.py`, `notebooks/02_versioning_demo.ipynb`
@@ -108,7 +109,7 @@ The Hadoop catalog commits by renaming files in the warehouse. That is unsafe on
 3. Version names are unique, are not branch names, and match `[A-Za-z0-9][A-Za-z0-9_.-]*` (not starting with `branch_`).
 4. `parent_version` and `merged_version` resolve, and parent chains have no cycles.
 5. `inventory_changes` counts per version equal the registry's `n_added` / `n_removed` / `n_changed`.
-6. ADR-nsi-minimal rules 1, 2, and 7 hold, and every geometry has a building, **at every version**, not only at the head. Since ADR-multi-source, rule 7 applies to NSI rows, every other row's `building_id` must be the hash of `(source_ref, source_record_id)`, and every `source_ref` must be registered in `sources`.
+6. ADR-nsi-minimal rules 1, 2, and 7 hold, and every geometry has a building, **at every version**, not only at the head. Since ADR-multi-source, rule 7 applies to NSI rows, every other row's `building_id` must be the hash of `(source_ref, source_record_id)`, and every `source_ref` must be registered in `sources`. Since [ADR-universal-building-schema](ADR-universal-building-schema.md), every row's `building_id` is that hash, `envelope_3d` geometries have Z, and every `lod` fits its role.
 
 Tags never expire by default (Iceberg tags have no `max-ref-age` unless one is set). `expire_snapshots` keeps any snapshot a tag or branch references, so all versions survive routine maintenance. Do not set a `max-ref-age` on version tags.
 

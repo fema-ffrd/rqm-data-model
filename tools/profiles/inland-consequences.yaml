@@ -1,0 +1,32 @@
+# Export profile: the inland-consequences Consequence Modeling Solution
+# (fema-ffrd/inland-consequences), whose Base Buildings target fields the
+# universal building schema is named after (ADR-universal-building-schema).
+#
+# Columns are its target fields; foundation types are crosswalked from the
+# granular canonical codes to its inland vocabulary (its documentation,
+# "NSI 2022 Public - Inland Foundation Type Mapping"). Missing values stay
+# NULL so the tool's own documented imputation applies.
+profile: inland-consequences
+description: >
+  Flat building table for inland flood consequence modeling: Base Buildings
+  target fields with inland foundation types and the WGS84 computation point.
+geometry: {as: none}
+columns:
+  id: {from: building_id, type: string}
+  source_ref: source_ref
+  source_record_id: source_record_id
+  occupancy_type: occupancy_type
+  first_floor_height: first_floor_height
+  foundation_type:
+    from: foundation_type
+    map: {S: SLAB, C: SHALLOW, P: SHALLOW, W: SHALLOW, B: BASEMENT, F: BASEMENT, I: PILE}
+  number_stories: number_stories
+  area: area
+  building_cost: building_cost
+  content_cost: content_cost
+  inventory_cost: inventory_cost
+  general_building_type: general_building_type
+  ground_elevation: ground_elevation
+  value_basis: value_basis
+  longitude: longitude
+  latitude: latitude

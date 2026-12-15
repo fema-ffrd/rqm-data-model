@@ -1,28 +1,34 @@
 """Load any building inventory into the RQM tables through a YAML source
-spec (ADR-multi-source).
+spec (ADR-universal-building-schema, ADR-multi-source).
 
 Usage
 -----
     python tools/ingest_source.py \
-        --spec test/data/sources/county-assessor.yaml \
-        --input /data/rqm/assessor-r1.gpkg \
+        --spec test/data/sources/nsi-2022-public.yaml \
+        --input test/data/nsi.parquet \
         --warehouse test/warehouse \
-        --version assessor-r1 --editor jdoe --reason "county assessor roll 2025"
+        --version nsi-sample-v1 --editor jdoe --reason "NSI 2022 sample"
 
 Session and catalog options (`--master`, `--catalog-type`, `--catalog-prop`,
-`--namespace`, `--conf`) are shared with `ingest_nsi.py`; see `--help`.
+`--namespace`, `--conf`) and table layouts at creation (`--partition`,
+`--write-order`) are described in `--help`.
 
-Each source keeps its own rows in `buildings`, scoped by `source_ref`, side
-by side with every other source (no cross-source matching). A load:
+Every source -- the National Structure Inventory included -- keeps its own
+rows in `buildings`, scoped by `source_ref`, side by side with every other
+source (no cross-source matching). A load:
 
 1. validates the spec (`sources.load_spec`) before Spark starts;
 2. reads the input (parquet / GeoParquet / CSV through Spark, GeoPackage
-   through Sedona with a pyogrio fallback), checks the referenced columns
-   exist and the native ids are unique and non-null;
+   through Sedona with a pyogrio fallback, FileGDB through pyogrio, with
+   MultiPatch / TIN layers converted to MULTIPOLYGON Z by GDAL's ogr2ogr),
+   checks the referenced columns exist and the native ids are unique and
+   non-null;
 3. applies the field rules (renames, Spark SQL expressions, code
-   crosswalks, defaults), casts to the `buildings` types, transforms the
-   geometry to EPSG:3857, derives a computation point (`ST_PointOnSurface`
-   for polygons) and, unless mapped, `x` / `y` as WGS84 lon / lat;
+   crosswalks, unit conversions, defaults), casts to the canonical
+   `buildings` types, transforms geometries to EPSG:3857, derives a
+   computation point (`ST_PointOnSurface` for polygons and 3D surfaces),
+   `longitude` / `latitude` (WGS84), and, unless mapped, `state_fips` /
+   `county_fips` from `census_block`;
 4. registers the spec in `source_specs` (by its canonical hash) and upserts
    the `sources` registry row (both on main, never branched);
 5. MERGEs the source's buildings as a full replacement *of that source*:
@@ -31,13 +37,15 @@ by side with every other source (no cross-source matching). A load:
    scoped the same way, and `building_lineage` (spec hash and version of
    the last load that changed each building: only the buildings this load
    added or changed are rewritten; ADR-source-sidecar-attributes);
-7. MERGEs the source's geometries (a computation point per building, plus
-   a display footprint for polygon sources), deletes the source's stale
-   geometries and any geometry whose building is gone.
+7. MERGEs the source's geometries (a computation point per building, the
+   primary footprint or 3D envelope, and every `geometries:` entry), deletes
+   the source's stale geometries and any geometry whose building is gone.
 
-`building_id` is the native id for NSI (`fd_id`) and
-`ingest_nsi.source_building_id_expr(source_ref, source_record_id)` (always
-negative) for every other source.
+A geometry-only spec (`attach_to`) skips steps 5 and 6: its geometries
+attach to the buildings of another source, matched by native id.
+
+`building_id` = `ingest_nsi.source_building_id_expr(source_ref,
+source_record_id)` (always negative) for every source.
 """
 
 from __future__ import annotations
@@ -45,9 +53,12 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 from ingest_nsi import (
@@ -56,15 +67,17 @@ from ingest_nsi import (
     BUILDINGS_COLUMNS,
     GEOM_SRID,
     NAMESPACE,
+    _key_value,
     add_session_arguments,
     apply_schema,
     assert_no_building_id_collisions,
     assert_no_geometry_id_collisions,
     build_spark,
     conform_buildings,
-    conformed_sql,
     default_editor,
     geometry_id_expr,
+    geoparquet_covering_columns,
+    layouts_from_args,
     native_geom_sql,
     ref_snapshot_id,
     require_branch,
@@ -77,23 +90,44 @@ from py4j.protocol import Py4JError
 from pyspark.errors import PySparkException
 from pyspark.sql import Column, DataFrame, Row, SparkSession
 from pyspark.sql import functions as F
-from sources import SourceSpec, SpecError, load_spec
+from pyspark.sql import types as T
+from sources import (
+    CONTAINER_FORMATS,
+    DERIVED_FROM_CENSUS_BLOCK,
+    SUBCODE_SEPARATOR,
+    Z_UNITS,
+    GeometryLayerSpec,
+    SourceSpec,
+    SpecError,
+    load_spec,
+)
 
 TARGET_CRS = f"EPSG:{GEOM_SRID}"
 
 # Spark geometry type names (Sedona ST_GeometryType) allowed per geometry
-# kind (ADR-nsi-minimal rule 3).
+# kind (ADR-nsi-minimal rule 3); surface_3d geometries must also have Z.
 GEOMETRY_TYPES: dict[str, tuple[str, ...]] = {
     "point": ("ST_Point",),
     "polygon": ("ST_Polygon", "ST_MultiPolygon"),
+    "surface_3d": ("ST_Polygon", "ST_MultiPolygon"),
 }
 
-# Working columns `prepare_input` adds beside the buildings columns.
-POINT_WKB = "_rqm_point_wkb"
-FOOTPRINT_WKB = "_rqm_footprint_wkb"
+# Working columns `prepare_input` / `prepare_layer` add beside the
+# buildings columns.
+POINT_WKB = "_rqm_point_wkb"  # the computation point
+SHAPE_WKB = "_rqm_shape_wkb"  # primary footprint / 3D envelope (else NULL)
 GEOM_REF = "_rqm_geom_ref"
 GEOM_TYPE = "_rqm_geom_type"
+GEOM_NDIMS = "_rqm_geom_ndims"
 _SEDONA_GEOM = "_rqm_g"
+# Geometry column of a staged GeoPackage / FileGDB layer whose spec entry
+# names no column.
+STAGED_GEOMETRY = "_rqm_geometry"
+
+
+def _extra(i: int, what: str) -> str:
+    """Working column of the i-th `geometries:` entry read from the input rows."""
+    return f"_rqm_g{i}_{what}"
 
 
 def quote_ident(name: str) -> str:
@@ -111,30 +145,107 @@ def sql_str(value: object) -> str:
 # Reading inputs
 # ---------------------------------------------------------------------------
 
+# (container path, layer, kind) -> staged parquet; a load reads its input
+# several times, so a layer is staged (and converted by GDAL) only once.
+_STAGED: dict[tuple[str, float, str | None, str, str], Path] = {}
+_EXTRACTED: dict[tuple[str, float], Path] = {}
 
-def _stage_gpkg_with_pyogrio(spec: SourceSpec, path: Path) -> Path:
-    """Copy a GeoPackage layer to a temporary parquet (geometry as WKB)."""
+
+def _tempdir(prefix: str) -> Path:
+    path = Path(tempfile.mkdtemp(prefix=prefix))
+    atexit.register(shutil.rmtree, path, True)
+    return path
+
+
+def container_path(path: str | Path) -> Path:
+    """A GeoPackage / FileGDB path, extracting a `.zip` archive once
+    (e.g. `x.gdb.zip` holding `x.gdb/`)."""
+    path = Path(path)
+    if path.suffix.lower() != ".zip":
+        return path
+    key = (str(path.resolve()), path.stat().st_mtime)
+    if key not in _EXTRACTED:
+        out = _tempdir("rqm-zip-")
+        with zipfile.ZipFile(path) as archive:
+            archive.extractall(out)
+        found = sorted(out.glob("**/*.gdb")) + sorted(out.glob("**/*.gpkg"))
+        if len(found) != 1:
+            raise ValueError(
+                f"{path}: expected one .gdb or .gpkg in the archive, found "
+                f"{[p.relative_to(out).as_posix() for p in found]}"
+            )
+        _EXTRACTED[key] = found[0]
+    return _EXTRACTED[key]
+
+
+def ogr2ogr() -> str:
+    """GDAL's ogr2ogr: the one beside the Python interpreter (conda), else PATH."""
+    beside = Path(sys.executable).with_name("ogr2ogr")
+    if beside.exists():
+        return str(beside)
+    found = shutil.which("ogr2ogr")
+    if found is None:
+        raise RuntimeError(
+            "GDAL's ogr2ogr is required to read MultiPatch / TIN layers; "
+            "install gdal (conda) or gdal-bin"
+        )
+    return found
+
+
+def stage_layer(path: str | Path, layer: str | None, kind: str, column: str) -> Path:
+    """Copy one GeoPackage / FileGDB layer to a temporary parquet with its
+    geometry as WKB in column `column`.
+
+    3D surfaces (`surface_3d`: MultiPatch, TIN, PolyhedralSurface) are
+    converted to MULTIPOLYGON Z by ogr2ogr first, since neither pyogrio nor
+    JTS (Sedona) reads those types.
+    """
     import pyarrow.parquet as pq
     import pyogrio
 
-    meta, table = pyogrio.read_arrow(str(path), layer=spec.input.layer)
+    path = container_path(path)
+    key = (str(path.resolve()), path.stat().st_mtime, layer, kind, column)
+    if key in _STAGED:
+        return _STAGED[key]
+    out = _tempdir("rqm-layer-")
+    source, source_layer = path, layer
+    if kind == "surface_3d":
+        source, source_layer = out / "layer.gpkg", "layer"
+        command = [ogr2ogr(), "-f", "GPKG", str(source), str(path)]
+        command += [layer] if layer else []
+        command += ["-nlt", "MULTIPOLYGONZ", "-nln", "layer"]
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise ValueError(
+                f"{path}: ogr2ogr could not convert layer {layer!r} to "
+                f"MULTIPOLYGON Z: {result.stderr.strip()}"
+            )
+    meta, table = pyogrio.read_arrow(str(source), layer=source_layer)
     geometry = meta.get("geometry_name") or "wkb_geometry"
-    if geometry in table.column_names and geometry != spec.input.geometry.column:
-        names = [
-            spec.input.geometry.column if n == geometry else n
-            for n in table.column_names
-        ]
-        table = table.rename_columns(names)
-    staged = Path(tempfile.mkdtemp(prefix="rqm-gpkg-")) / "layer.parquet"
-    atexit.register(shutil.rmtree, staged.parent, True)
+    if geometry in table.column_names and geometry != column:
+        if column in table.column_names:
+            table = table.drop_columns([column])
+        table = table.rename_columns(
+            [column if n == geometry else n for n in table.column_names]
+        )
+    staged = out / "layer.parquet"
     pq.write_table(table, staged)
+    _STAGED[key] = staged
     return staged
 
 
-def read_input(
-    spark: SparkSession, spec: SourceSpec, input_path: str | Path
-) -> tuple[DataFrame, str]:
-    """Read the input file; returns the frame and how its geometry is encoded.
+def read_layer(
+    spark: SparkSession,
+    spec: SourceSpec,
+    input_path: str | Path,
+    *,
+    layer: str | None,
+    kind: str,
+    column: str | None,
+    lonlat: bool = False,
+) -> tuple[DataFrame, str, str | None]:
+    """Read one layer of the input; returns the frame, how its geometry is
+    encoded, and the geometry column.
 
     Encodings: `wkb` (binary column), `wkt` (text column), `geometry`
     (Sedona geometry from the GeoParquet / GeoPackage readers), or
@@ -142,26 +253,34 @@ def read_input(
     """
     fmt, path = spec.input.format, str(input_path)
     options = dict(spec.input.options)
-    lonlat = spec.input.geometry.column is None
     if fmt == "parquet":
-        return spark.read.options(**options).parquet(path), (
-            "lonlat" if lonlat else "wkb"
+        return (
+            spark.read.options(**options).parquet(path),
+            "lonlat" if lonlat else "wkb",
+            column,
         )
     if fmt == "geoparquet":
-        return spark.read.format("geoparquet").options(**options).load(path), "geometry"
+        df = spark.read.format("geoparquet").options(**options).load(path)
+        return df, "geometry", column
     if fmt == "csv":
         options.setdefault("header", "true")
-        return spark.read.options(**options).csv(path), "lonlat" if lonlat else "wkt"
-    if fmt == "gpkg":
+        return (
+            spark.read.options(**options).csv(path),
+            "lonlat" if lonlat else "wkt",
+            column,
+        )
+    if fmt not in CONTAINER_FORMATS:
+        raise ValueError(f"unsupported input format {fmt!r}")
+    if fmt == "gpkg" and column is not None and kind != "surface_3d":
         try:
             df = (
                 spark.read.format("geopackage")
-                .option("tableName", spec.input.layer)
+                .option("tableName", layer)
                 .options(**options)
                 .load(path)
             )
-            if spec.input.geometry.column in df.columns:
-                return df, "geometry"
+            if column in df.columns:
+                return df, "geometry", column
         # Sedona reader unavailable or layer unsupported.
         except (PySparkException, Py4JError) as err:
             print(
@@ -169,20 +288,36 @@ def read_input(
                 "staging the layer through pyogrio",
                 file=sys.stderr,
             )
-        staged = _stage_gpkg_with_pyogrio(spec, Path(path))
-        return spark.read.parquet(str(staged)), "wkb"
-    raise ValueError(f"unsupported input format {fmt!r}")
+    column = column or STAGED_GEOMETRY
+    staged = stage_layer(path, layer, kind, column)
+    return spark.read.parquet(str(staged)), "wkb", column
 
 
-def _geometry_sql(spec: SourceSpec, encoding: str) -> str:
-    """Sedona geometry of the input row, in the input CRS."""
+def read_input(
+    spark: SparkSession, spec: SourceSpec, input_path: str | Path
+) -> tuple[DataFrame, str]:
+    """Read the primary input rows; returns the frame and its geometry encoding."""
     g = spec.input.geometry
+    df, encoding, _ = read_layer(
+        spark,
+        spec,
+        input_path,
+        layer=spec.input.layer,
+        kind=g.kind,
+        column=g.column or STAGED_GEOMETRY,
+        lonlat=g.column is None and g.lon is not None,
+    )
+    return df, encoding
+
+
+def _geometry_sql(encoding: str, column: str | None, lon=None, lat=None) -> str:
+    """Sedona geometry of the input row, in the input CRS."""
     if encoding == "lonlat":
         return (
-            f"ST_Point(CAST({quote_ident(g.lon)} AS DOUBLE), "
-            f"CAST({quote_ident(g.lat)} AS DOUBLE))"
+            f"ST_Point(CAST({quote_ident(lon)} AS DOUBLE), "
+            f"CAST({quote_ident(lat)} AS DOUBLE))"
         )
-    col = quote_ident(g.column)
+    col = quote_ident(column)
     if encoding == "wkb":
         return f"ST_GeomFromWKB({col})"
     if encoding == "wkt":
@@ -190,41 +325,78 @@ def _geometry_sql(spec: SourceSpec, encoding: str) -> str:
     return col
 
 
-def _with_geometry(df: DataFrame, spec: SourceSpec, encoding: str) -> DataFrame:
-    """Add the computation point / footprint as EPSG:3857 WKB, plus its type.
-
-    WKB points already in EPSG:3857 (NSI) pass through byte for byte, so
-    their geometries compare equal across reloads; everything else goes
-    through Sedona (`ST_Transform`, `ST_PointOnSurface`). The geometry type
-    is checked for every source except the built-in NSI spec, whose
-    national-scale load skips the extra WKB parse.
-    """
-    kind, crs = spec.input.geometry.kind, spec.input.crs
-    if encoding == "wkb" and kind == "point" and crs == TARGET_CRS:
-        column = quote_ident(spec.input.geometry.column)
-        geom_type = (
-            F.lit(None).cast("string")
-            if spec.builtin
-            else F.expr(f"ST_GeometryType(ST_GeomFromWKB({column}))")
-        )
-        return (
-            df.withColumn(POINT_WKB, F.expr(f"CAST({column} AS BINARY)"))
-            .withColumn(FOOTPRINT_WKB, F.lit(None).cast("binary"))
-            .withColumn(GEOM_TYPE, geom_type)
-        )
-    geom = _geometry_sql(spec, encoding)
+def _in_target_crs(geom: str, crs: str, z_unit: str = "m") -> str:
+    """`geom` (Sedona SQL) transformed to EPSG:3857, with Z scaled to meters."""
     if crs != TARGET_CRS:
         geom = f"ST_Transform({geom}, {sql_str(crs)}, {sql_str(TARGET_CRS)})"
-    df = df.withColumn(_SEDONA_GEOM, F.expr(geom)).withColumn(
-        GEOM_TYPE, F.expr(f"ST_GeometryType({_SEDONA_GEOM})")
-    )
-    if kind == "polygon":
-        df = df.withColumn(FOOTPRINT_WKB, F.expr(f"ST_AsBinary({_SEDONA_GEOM})"))
-        point = f"ST_PointOnSurface({_SEDONA_GEOM})"
-    else:
-        df = df.withColumn(FOOTPRINT_WKB, F.lit(None).cast("binary"))
+    factor = Z_UNITS[z_unit]
+    if factor != 1.0:
+        geom = f"ST_Affine({geom}, 1, 0, 0, 0, 1, 0, 0, 0, {factor!r}, 0, 0, 0)"
+    return geom
+
+
+def _with_geometry(df: DataFrame, spec: SourceSpec, encoding: str) -> DataFrame:
+    """Add the computation point and the primary footprint / 3D envelope as
+    EPSG:3857 WKB, plus the geometry's type and number of dimensions.
+
+    WKB points already in EPSG:3857 (e.g. NSI's `shape`) pass through byte
+    for byte, so their geometries compare equal across reloads; everything
+    else goes through Sedona (`ST_Transform`, `ST_PointOnSurface`, for 3D
+    surfaces of their 2D projection).
+    """
+    g = spec.input.geometry
+    kind, crs = g.kind, spec.input.crs
+    if encoding == "wkb" and kind == "point" and crs == TARGET_CRS:
+        column = quote_ident(g.column or STAGED_GEOMETRY)
+        parsed = f"ST_GeomFromWKB({column})"
+        return (
+            df.withColumn(POINT_WKB, F.expr(f"CAST({column} AS BINARY)"))
+            .withColumn(SHAPE_WKB, F.lit(None).cast("binary"))
+            .withColumn(GEOM_TYPE, F.expr(f"ST_GeometryType({parsed})"))
+            .withColumn(GEOM_NDIMS, F.expr(f"ST_NDims({parsed})"))
+        )
+    geom = _geometry_sql(encoding, g.column or STAGED_GEOMETRY, g.lon, g.lat)
+    df = df.withColumn(_SEDONA_GEOM, F.expr(_in_target_crs(geom, crs, g.z_unit)))
+    df = df.withColumn(GEOM_TYPE, F.expr(f"ST_GeometryType({_SEDONA_GEOM})"))
+    df = df.withColumn(GEOM_NDIMS, F.expr(f"ST_NDims({_SEDONA_GEOM})"))
+    if kind == "point":
+        df = df.withColumn(SHAPE_WKB, F.lit(None).cast("binary"))
         point = _SEDONA_GEOM
+    else:
+        df = df.withColumn(SHAPE_WKB, F.expr(f"ST_AsBinary({_SEDONA_GEOM})"))
+        flat = f"ST_Force2D({_SEDONA_GEOM})" if kind == "surface_3d" else _SEDONA_GEOM
+        point = f"ST_PointOnSurface({flat})"
     return df.withColumn(POINT_WKB, F.expr(f"ST_AsBinary({point})")).drop(_SEDONA_GEOM)
+
+
+def _with_row_geometries(df: DataFrame, spec: SourceSpec, encoding: str) -> DataFrame:
+    """Add WKB / type / dims of the `geometries:` entries read from the
+    input rows themselves (entries without a `layer`)."""
+    for i, entry in enumerate(spec.geometries):
+        if entry.layer is not None:
+            continue
+        geom = _in_target_crs(
+            _geometry_sql(encoding, entry.column),
+            entry.crs or spec.input.crs,
+            entry.z_unit,
+        )
+        df = (
+            df.withColumn(_SEDONA_GEOM, F.expr(geom))
+            .withColumn(_extra(i, "wkb"), F.expr(f"ST_AsBinary({_SEDONA_GEOM})"))
+            .withColumn(_extra(i, "type"), F.expr(f"ST_GeometryType({_SEDONA_GEOM})"))
+            .withColumn(_extra(i, "ndims"), F.expr(f"ST_NDims({_SEDONA_GEOM})"))
+            .drop(_SEDONA_GEOM)
+        )
+    return df
+
+
+def bad_geometry(kind: str, type_col: str, ndims_col: str) -> Column:
+    """TRUE for a geometry whose type does not fit `kind` (rule 3)."""
+    allowed = ", ".join(sql_str(t) for t in GEOMETRY_TYPES[kind])
+    bad = f"{type_col} IS NOT NULL AND ({type_col} NOT IN ({allowed})"
+    if kind == "surface_3d":
+        bad += f" OR {ndims_col} < 3"
+    return F.expr(bad + ")")
 
 
 # ---------------------------------------------------------------------------
@@ -235,16 +407,21 @@ def _with_geometry(df: DataFrame, spec: SourceSpec, encoding: str) -> DataFrame:
 # Integral target types. Text such as "2.0" (common in CSV exports) does not
 # cast to them directly under ANSI mode, so text goes through DECIMAL first.
 _INTEGRAL_TYPES = {"smallint", "int", "bigint"}
+_FRACTIONAL = (T.FloatType, T.DoubleType, T.DecimalType)
 
 
-def identity_columns(spec: SourceSpec) -> tuple[Column, Column | None]:
-    """(source_record_id, building_id) of an input row; building_id is None
-    for hashed ids, which `source_building_id_expr` computes from the
-    record id once `source_ref` is a column."""
-    id_col = F.col(quote_ident(spec.id.column))
-    if spec.id.scheme == "native":
-        return id_col.cast("bigint").cast("string"), id_col.cast("bigint")
-    return id_col.cast("string"), None
+def native_id(df: DataFrame, column: str) -> Column:
+    """The native id in `column` as a string: integral values without a
+    decimal part (`127598931`, not `127598931.0`), text trimmed. Ids and
+    attach keys go through the same normalization, so an integer id
+    matches the same id stored as text or as a float in another layer."""
+    col = F.col(quote_ident(column))
+    dtype = df.schema[column].dataType
+    if isinstance(dtype, _FRACTIONAL):
+        return col.cast("decimal(38,0)").cast("string")
+    if isinstance(dtype, T.StringType):
+        return F.trim(col)
+    return col.cast("string")
 
 
 def rule_column(
@@ -253,7 +430,8 @@ def rule_column(
     """The value of buildings column `target`, cast to its type (NULL if unmapped).
 
     `text_columns` are the input's string columns; a rename of one of them
-    into an integral column is cast through DECIMAL(38, 6).
+    into an integral column is cast through DECIMAL(38, 6). A rule's `unit`
+    converts the value to the canonical unit before the cast.
     """
     dtype = BUILDINGS_CAST[target]
     rule = spec.rules.get(target)
@@ -272,19 +450,34 @@ def rule_column(
             value = F.trim(value).cast("decimal(38,6)")
     else:
         value = F.lit(None)
+    if rule.unit is not None and rule.unit_factor != 1.0:
+        value = value.cast("double") * F.lit(rule.unit_factor)
     value = value.cast(dtype)
     if rule.default is not None:
         value = F.coalesce(value, F.lit(rule.default).cast(dtype))
     return value.alias(target)
 
 
+def _derived_column(spec: SourceSpec, target: str, text_columns) -> Column:
+    """A mappable column, derived from census_block when the spec leaves it
+    unmapped (`sources.DERIVED_FROM_CENSUS_BLOCK`)."""
+    digits = DERIVED_FROM_CENSUS_BLOCK.get(target)
+    if digits is None or target in spec.rules:
+        return rule_column(spec, target, text_columns)
+    block = rule_column(spec, "census_block", text_columns)
+    return F.when(F.length(block) >= digits, F.substring(block, 1, digits)).alias(
+        target
+    )
+
+
 def prepare_input(
     spark: SparkSession, spec: SourceSpec, input_path: str | Path
 ) -> DataFrame:
     """The input mapped onto `buildings` (every column except `ingested_at`)
-    plus the working geometry columns `_rqm_point_wkb`, `_rqm_footprint_wkb`
-    (polygon sources), `_rqm_geom_ref` (geometries.source_ref), and
-    `_rqm_geom_type`.
+    plus the working geometry columns `_rqm_point_wkb`, `_rqm_shape_wkb`
+    (polygon and 3D sources), `_rqm_geom_ref` (geometries.source_ref),
+    `_rqm_geom_type`, `_rqm_geom_ndims`, and those of the `geometries:`
+    entries read from the same rows.
 
     Raises if the input lacks a column the spec reads by name.
     """
@@ -295,77 +488,97 @@ def prepare_input(
             f"{input_path}: columns {missing} named by spec {spec.source_ref!r} "
             f"are not in the input (it has {sorted(raw.columns)})"
         )
-    staged = _with_geometry(raw, spec, encoding)
+    staged = _with_row_geometries(_with_geometry(raw, spec, encoding), spec, encoding)
     text_columns = frozenset(
         f.name for f in raw.schema.fields if f.dataType.typeName() == "string"
     )
-
-    record_id, building_id = identity_columns(spec)
     subcode = spec.input.geometry.subcode
     geom_ref = (
         F.concat(
-            F.lit(f"{spec.source_ref}-"),
+            F.lit(f"{spec.source_ref}{SUBCODE_SEPARATOR}"),
             F.coalesce(F.col(quote_ident(subcode)).cast("string"), F.lit("unknown")),
         )
         if subcode
         else F.lit(spec.source_ref)
     )
+    extras = [
+        _extra(i, what)
+        for i, entry in enumerate(spec.geometries)
+        if entry.layer is None
+        for what in ("wkb", "type", "ndims")
+    ]
+    lonlat = (
+        f"ST_Transform(ST_GeomFromWKB({POINT_WKB}), {sql_str(TARGET_CRS)}, 'EPSG:4326')"
+    )
     mapped = staged.select(
         F.lit(spec.source_ref).alias("source_ref"),
-        record_id.alias("source_record_id"),
-        *([building_id.alias("building_id")] if building_id is not None else []),
-        *[rule_column(spec, c, text_columns) for c in BUILDINGS_CAST],
+        native_id(raw, spec.id.column).alias("source_record_id"),
+        *[
+            _derived_column(spec, c, text_columns)
+            for c in BUILDINGS_CAST
+            if c not in ("longitude", "latitude")
+        ],
+        F.expr(f"ST_X({lonlat})").cast("double").alias("longitude"),
+        F.expr(f"ST_Y({lonlat})").cast("double").alias("latitude"),
         F.col(POINT_WKB),
-        F.col(FOOTPRINT_WKB),
+        F.col(SHAPE_WKB),
         geom_ref.alias(GEOM_REF),
         F.col(GEOM_TYPE),
+        F.col(GEOM_NDIMS),
+        *extras,
+    ).withColumn(
+        "building_id",
+        source_building_id_expr(F.col("source_ref"), F.col("source_record_id")),
     )
-    if building_id is None:
-        mapped = mapped.withColumn(
-            "building_id",
-            source_building_id_expr(F.col("source_ref"), F.col("source_record_id")),
-        )
-    if "x" not in spec.rules:
-        # NSI publishes x / y as WGS84 lon / lat; other sources follow suit.
-        lonlat = f"ST_Transform(ST_GeomFromWKB({POINT_WKB}), {sql_str(TARGET_CRS)}, 'EPSG:4326')"
-        mapped = mapped.withColumn("x", F.expr(f"ST_X({lonlat})")).withColumn(
-            "y", F.expr(f"ST_Y({lonlat})")
-        )
     return mapped.select(
         *[c for c in BUILDINGS_COLUMNS if c != "ingested_at"],
         POINT_WKB,
-        FOOTPRINT_WKB,
+        SHAPE_WKB,
         GEOM_REF,
         GEOM_TYPE,
+        GEOM_NDIMS,
+        *extras,
     )
 
 
 def validate_input(
     spark: SparkSession, spec: SourceSpec, input_path: str | Path
 ) -> dict:
-    """Load-time checks; raises ValueError listing every failed check.
+    """Load-time checks of the primary rows; raises ValueError listing every
+    failed check.
 
     Checks: native ids are non-null and unique; every row has a geometry of
-    the spec's kind (ADR-nsi-minimal rules 1 and 3); `occtype` is non-null
-    (rule 5). Every mapped value is computed, so a value that does not cast
-    to its column type fails here rather than mid-load. Returns `n_input`
-    and `n_null_cbfips` (rows that will land in the NULL-state partition of
-    `buildings`).
+    the spec's kind (ADR-nsi-minimal rules 1 and 3; 3D surfaces need Z);
+    geometries of `geometries:` entries read from the same rows have their
+    kind (they may be NULL); `occupancy_type` is non-null (rule 5). Every
+    mapped value is computed, so a value that does not cast to its column
+    type fails here rather than mid-load. Returns `n_input` and
+    `n_null_census_block` (rows with a NULL or blank census_block, which
+    land in the NULL `state_fips` partition of `buildings` unless the spec
+    maps `state_fips`).
     """
     prepared = prepare_input(spark, spec, input_path)
-    allowed = ", ".join(sql_str(t) for t in GEOMETRY_TYPES[spec.input.geometry.kind])
-    bad_type = F.expr(f"{GEOM_TYPE} IS NOT NULL AND {GEOM_TYPE} NOT IN ({allowed})")
-    row = prepared.agg(
+    kind = spec.input.geometry.kind
+    aggs = [
         F.count("*").alias("n"),
         F.sum(F.col("source_record_id").isNull().cast("int")).alias("null_ids"),
         F.countDistinct("source_record_id").alias("distinct_ids"),
         F.sum(F.col(POINT_WKB).isNull().cast("int")).alias("null_geom"),
-        F.sum(bad_type.cast("int")).alias("bad_geom"),
-        F.sum(F.col("occtype").isNull().cast("int")).alias("null_occtype"),
-        F.sum(F.col("cbfips").isNull().cast("int")).alias("null_cbfips"),
+        F.sum(bad_geometry(kind, GEOM_TYPE, GEOM_NDIMS).cast("int")).alias("bad_geom"),
+        F.sum(F.col("occupancy_type").isNull().cast("int")).alias("null_occupancy"),
+        F.sum(
+            (F.col("census_block").isNull() | (F.trim("census_block") == "")).cast(
+                "int"
+            )
+        ).alias("null_block"),
         # Forces every mapped column (and its cast) to be evaluated.
         F.max(F.xxhash64(*BUILDINGS_CAST)).alias("_all_columns"),
-    ).collect()[0]
+    ]
+    for i, entry in enumerate(spec.geometries):
+        if entry.layer is None:
+            bad = bad_geometry(entry.kind, _extra(i, "type"), _extra(i, "ndims"))
+            aggs.append(F.sum(bad.cast("int")).alias(f"bad_g{i}"))
+    row = prepared.agg(*aggs).collect()[0]
     n = row["n"]
     problems = []
     if not n:
@@ -388,14 +601,19 @@ def validate_input(
     if row["null_geom"]:
         problems.append(f"{row['null_geom']} rows have no geometry (rule 1)")
     if row["bad_geom"]:
-        kinds = ", ".join(GEOMETRY_TYPES[spec.input.geometry.kind])
         problems.append(
-            f"{row['bad_geom']} geometries are not {kinds} (rule 3; "
-            f"input.geometry.kind={spec.input.geometry.kind})"
+            f"{row['bad_geom']} geometries are not {_kind_text(kind)} "
+            f"(rule 3; input.geometry.kind={kind})"
         )
-    if row["null_occtype"]:
+    for i, entry in enumerate(spec.geometries):
+        if entry.layer is None and row[f"bad_g{i}"]:
+            problems.append(
+                f"{row[f'bad_g{i}']} geometries of geometries[{i}] "
+                f"({entry.column}) are not {_kind_text(entry.kind)} (rule 3)"
+            )
+    if row["null_occupancy"]:
         problems.append(
-            f"{row['null_occtype']} rows map to a NULL occtype (rule 5): "
+            f"{row['null_occupancy']} rows map to a NULL occupancy_type (rule 5): "
             "add the codes to the crosswalk or give a default"
         )
     if problems:
@@ -403,7 +621,131 @@ def validate_input(
             f"{input_path} does not load as {spec.source_ref!r}:\n"
             + "\n".join(f"  - {p}" for p in problems)
         )
-    return {"n_input": n, "n_null_cbfips": row["null_cbfips"] or 0}
+    return {"n_input": n, "n_null_census_block": row["null_block"] or 0}
+
+
+def _kind_text(kind: str) -> str:
+    text = " or ".join(GEOMETRY_TYPES[kind])
+    return f"{text} with Z" if kind == "surface_3d" else text
+
+
+def prepare_layer(
+    spark: SparkSession,
+    spec: SourceSpec,
+    input_path: str | Path,
+    index: int,
+) -> DataFrame:
+    """The rows of `geometries:` entry `index` that names a `layer` (or of a
+    geometry-only spec): `building_id` (hash of the buildings' source and
+    the normalized `key`), `source_record_id` (the key), and the geometry
+    as EPSG:3857 WKB with its type and number of dimensions."""
+    entry = spec.geometries[index]
+    raw, encoding, column = read_layer(
+        spark,
+        spec,
+        input_path,
+        layer=entry.layer,
+        kind=entry.kind,
+        column=entry.column,
+    )
+    missing = sorted({entry.key, column} - set(raw.columns))
+    if missing:
+        raise ValueError(
+            f"{input_path}: columns {missing} named by geometries[{index}] of spec "
+            f"{spec.source_ref!r} are not in layer {entry.layer!r} "
+            f"(it has {sorted(raw.columns)})"
+        )
+    geom = _in_target_crs(
+        _geometry_sql(encoding, column), entry.crs or spec.input.crs, entry.z_unit
+    )
+    owner = spec.attach_to or spec.source_ref
+    return raw.select(
+        native_id(raw, entry.key).alias("source_record_id"),
+        F.expr(geom).alias(_SEDONA_GEOM),
+    ).select(
+        source_building_id_expr(F.lit(owner), F.col("source_record_id")).alias(
+            "building_id"
+        ),
+        "source_record_id",
+        F.expr(f"ST_AsBinary({_SEDONA_GEOM})").alias("wkb"),
+        F.expr(f"ST_GeometryType({_SEDONA_GEOM})").alias("geom_type"),
+        F.expr(f"ST_NDims({_SEDONA_GEOM})").alias("geom_ndims"),
+    )
+
+
+def validate_layer(
+    spark: SparkSession,
+    spec: SourceSpec,
+    input_path: str | Path,
+    index: int,
+    catalog: str,
+    namespace: str = NAMESPACE,
+    branch: str | None = None,
+) -> dict:
+    """Load-time checks of a `geometries:` entry that names a layer (or of a
+    geometry-only spec); raises ValueError listing every failed check.
+
+    Keys are non-null and unique; every row has a geometry of the entry's
+    kind (rule 3); every key matches a building of the owning source (the
+    spec's own, or `attach_to`) on `branch` -- unless the entry says
+    `on_unmatched: skip`, which only reports them. Returns `n_rows` and
+    `n_unmatched`.
+    """
+    entry = spec.geometries[index]
+    rows = prepare_layer(spark, spec, input_path, index)
+    present = spark.table(table_name(catalog, "buildings", namespace, branch)).select(
+        "building_id", F.lit(True).alias("_present")
+    )
+    row = (
+        rows.join(present, "building_id", "left")
+        .agg(
+            F.count("*").alias("n"),
+            F.sum(F.col("source_record_id").isNull().cast("int")).alias("null_keys"),
+            F.countDistinct("source_record_id").alias("distinct_keys"),
+            F.sum(F.col("wkb").isNull().cast("int")).alias("null_geom"),
+            F.sum(
+                bad_geometry(entry.kind, "geom_type", "geom_ndims").cast("int")
+            ).alias("bad_geom"),
+            F.sum(
+                (
+                    F.col("_present").isNull() & F.col("source_record_id").isNotNull()
+                ).cast("int")
+            ).alias("unmatched"),
+        )
+        .collect()[0]
+    )
+    where = f"geometries[{index}] (layer {entry.layer!r})"
+    owner = spec.attach_to or spec.source_ref
+    n, problems = row["n"], []
+    if not n:
+        problems.append(f"{where} has no rows")
+    if row["null_keys"]:
+        problems.append(f"{where}: {row['null_keys']} rows have a NULL {entry.key}")
+    n_dupes = n - (row["null_keys"] or 0) - row["distinct_keys"]
+    if n_dupes:
+        problems.append(
+            f"{where}: {n_dupes} duplicate keys in {entry.key} (one {entry.label} "
+            "geometry per building)"
+        )
+    if row["null_geom"]:
+        problems.append(f"{where}: {row['null_geom']} rows have no geometry")
+    if row["bad_geom"]:
+        problems.append(
+            f"{where}: {row['bad_geom']} geometries are not {_kind_text(entry.kind)} "
+            "(rule 3)"
+        )
+    unmatched = row["unmatched"] or 0
+    if unmatched and entry.on_unmatched == "error":
+        problems.append(
+            f"{where}: {unmatched} keys in {entry.key} match no {owner} building "
+            "on the branch (set on_unmatched: skip to load the others)"
+        )
+    if problems:
+        raise ValueError(
+            f"{input_path} does not load as {spec.source_ref!r}:\n"
+            + "\n".join(f"  - {p}" for p in problems)
+        )
+    return {"n_rows": n, "n_unmatched": unmatched}
 
 
 def crosswalk_gaps(
@@ -414,6 +756,8 @@ def crosswalk_gaps(
     Such rows get the rule's `default` (or NULL); the most frequent `limit`
     codes are reported per target column.
     """
+    if spec.is_geometry_only:
+        return {}
     raw, _ = read_input(spark, spec, input_path)
     gaps: dict[str, dict[str, int]] = {}
     for rule in spec.fields:
@@ -433,6 +777,30 @@ def crosswalk_gaps(
         if rows:
             gaps[rule.target] = {r["code"]: r["count"] for r in rows}
     return gaps
+
+
+def unreferenced_columns(
+    spark: SparkSession, spec: SourceSpec, input_path: str | Path
+) -> list[str]:
+    """Columns of the primary input that the spec does not read (by name or
+    inside an `expr`): fields a new release of the source added, which the
+    spec would silently drop. GeoParquet covering columns are not reported.
+    """
+    if spec.is_geometry_only:
+        return []
+    raw, _ = read_input(spark, spec, input_path)
+    exprs = " ".join(r.expr for r in spec.fields if r.expr)
+    words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", exprs))
+    known = spec.input_columns | words | {STAGED_GEOMETRY}
+    if spec.input.format in ("parquet", "geoparquet"):
+        import pyarrow.parquet as pq
+
+        try:
+            schema = pq.ParquetFile(str(input_path)).schema_arrow
+            known |= geoparquet_covering_columns(schema)
+        except (OSError, ValueError):  # a parquet directory
+            pass
+    return sorted(c for c in raw.columns if c not in known)
 
 
 # ---------------------------------------------------------------------------
@@ -559,16 +927,17 @@ def get_source(
 def source_scope_sql(spec_or_ref: SourceSpec | str, alias: str | None = None) -> str:
     """SQL predicate: a `buildings` row belongs to the source."""
     ref = spec_or_ref if isinstance(spec_or_ref, str) else spec_or_ref.source_ref
-    return f"{conformed_sql('source_ref', alias)} = {sql_str(ref)}"
+    p = f"{alias}." if alias else ""
+    return f"{p}source_ref = {sql_str(ref)}"
 
 
-def geometry_scope_sql(spec: SourceSpec, alias: str = "g") -> str:
-    """SQL predicate: a `geometries` row was derived by the source
-    (`source_ref` = `<ref>` or `<ref>-<subcode>`)."""
-    ref = spec.source_ref
+def geometry_scope_sql(spec_or_ref: SourceSpec | str, alias: str = "g") -> str:
+    """SQL predicate: a `geometries` row was written by the source
+    (`source_ref` = `<ref>` or `<ref>:<subcode>`)."""
+    ref = spec_or_ref if isinstance(spec_or_ref, str) else spec_or_ref.source_ref
     return (
         f"({alias}.source_ref = {sql_str(ref)} "
-        f"OR startswith({alias}.source_ref, {sql_str(ref + '-')}))"
+        f"OR startswith({alias}.source_ref, {sql_str(ref + SUBCODE_SEPARATOR)}))"
     )
 
 
@@ -597,13 +966,9 @@ def merge_buildings(
         .withColumn("ingested_at", F.current_timestamp())
         .select(*BUILDINGS_COLUMNS)
     )
-    if spec.id.scheme == "hash":
-        existing = conform_buildings(spark.table(target)).where("building_id < 0")
-        assert_no_building_id_collisions(rows, existing)
+    assert_no_building_id_collisions(rows, conform_buildings(spark.table(target)))
 
-    changed = " OR ".join(
-        f"NOT ({conformed_sql(c, 't')} <=> s.{c})" for c in BUILDING_COMPARE_COLUMNS
-    )
+    changed = " OR ".join(f"NOT (t.{c} <=> s.{c})" for c in BUILDING_COMPARE_COLUMNS)
     rows.createOrReplaceTempView("_rqm_load_buildings")
     try:
         spark.sql(
@@ -621,6 +986,107 @@ def merge_buildings(
     return spark.table(target).where(source_scope_sql(spec)).count()
 
 
+def _geometry_rows(
+    rows: DataFrame,
+    *,
+    wkb: str,
+    source_ref: Column,
+    role: str,
+    purpose: str,
+    lod: int,
+    selected: bool,
+) -> DataFrame:
+    """`geometries` rows (without `geometry_id`) from WKB column `wkb`."""
+    return rows.where(F.col(wkb).isNotNull()).select(
+        F.col("building_id"),
+        F.lit(role).alias("role"),
+        F.lit(purpose).alias("purpose"),
+        F.lit(lod).cast("smallint").alias("lod"),
+        F.lit(selected).alias("is_selected_for_export"),
+        F.lit(None).cast("string").alias("alt_group_key"),
+        source_ref.alias("source_ref"),
+        F.lit(TARGET_CRS).alias("crs"),
+        F.expr(native_geom_sql(wkb)).alias("geom"),
+        F.current_timestamp().alias("ingested_at"),
+    )
+
+
+def build_geometries_df(
+    spark: SparkSession,
+    spec: SourceSpec,
+    input_path: str | Path,
+    catalog: str,
+    namespace: str = NAMESPACE,
+    branch: str | None = None,
+) -> DataFrame:
+    """Every geometry row a load of `spec` writes, for buildings present on
+    `branch`: the selected computation point and the primary footprint / 3D
+    envelope of each building, each `geometries:` entry read from the same
+    rows, and each entry read from another layer (or, for a geometry-only
+    spec, attached to another source's buildings) whose key matches a
+    building. `geometry_id` is the stable natural-key hash."""
+    present = spark.table(table_name(catalog, "buildings", namespace, branch)).select(
+        "building_id"
+    )
+    own_ref = F.lit(spec.source_ref)
+    frames: list[DataFrame] = []
+    if not spec.is_geometry_only:
+        rows = prepare_input(spark, spec, input_path).join(
+            present, "building_id", "left_semi"
+        )
+        g = spec.input.geometry
+        frames.append(
+            _geometry_rows(
+                rows,
+                wkb=POINT_WKB,
+                source_ref=F.col(GEOM_REF),
+                role="point",
+                purpose="computation",
+                lod=0,
+                selected=True,
+            )
+        )
+        if g.kind != "point":
+            frames.append(
+                _geometry_rows(
+                    rows,
+                    wkb=SHAPE_WKB,
+                    source_ref=F.col(GEOM_REF),
+                    role=g.role,
+                    purpose="display",
+                    lod=g.lod,
+                    selected=False,
+                )
+            )
+        for i, entry in enumerate(spec.geometries):
+            if entry.layer is None:
+                frames.append(_entry_rows(rows, entry, _extra(i, "wkb"), own_ref))
+    for i, entry in enumerate(spec.geometries):
+        if entry.layer is not None or spec.is_geometry_only:
+            rows = prepare_layer(spark, spec, input_path, i).join(
+                present, "building_id", "left_semi"
+            )
+            frames.append(_entry_rows(rows, entry, "wkb", own_ref))
+    geoms = frames[0]
+    for frame in frames[1:]:
+        geoms = geoms.unionByName(frame)
+    return geoms.select(geometry_id_expr().alias("geometry_id"), *geoms.columns)
+
+
+def _entry_rows(
+    rows: DataFrame, entry: GeometryLayerSpec, wkb: str, source_ref: Column
+) -> DataFrame:
+    return _geometry_rows(
+        rows,
+        wkb=wkb,
+        source_ref=source_ref,
+        role=entry.role,
+        purpose=entry.purpose,
+        lod=entry.lod,
+        selected=False,
+    )
+
+
 def merge_geometries(
     spark: SparkSession,
     spec: SourceSpec,
@@ -629,46 +1095,20 @@ def merge_geometries(
     namespace: str = NAMESPACE,
     branch: str | None = None,
 ) -> int:
-    """MERGE the source's geometries into `branch`; run after `merge_buildings`.
+    """MERGE the source's geometries into `branch`; run after `merge_buildings`
+    (and for `geometries:` entries with a `layer`, after `validate_layer`).
 
-    Per building present on the branch: a `role='point'`,
-    `purpose='computation'`, selected row, and for polygon sources a
-    `role='footprint'`, `purpose='display'` row. `geometry_id` is the stable
-    natural-key hash (`geometry_id_expr`). Existing rows are updated only
+    Writes the rows of `build_geometries_df`. Existing rows are updated only
     when the geometry or CRS changed; `is_selected_for_export` is never
-    overwritten. Afterwards, geometries the source derived for its own
-    buildings that are not in this load are deleted, as are geometries of
-    any source whose building is gone. Returns the count of geometries the
-    source derived for its own buildings (`geometry_scope_sql` on buildings
-    of the source) at the branch head.
+    overwritten. Afterwards, geometries the source wrote that are not in
+    this load are deleted (its scope, `geometry_scope_sql`: for a
+    geometry-only spec, its geometries on the other source's buildings), as
+    are geometries of any source whose building is gone. Returns the count
+    of the source's geometries at the branch head.
     """
     target = table_name(catalog, "geometries", namespace, branch)
     buildings_table = table_name(catalog, "buildings", namespace, branch)
-    present = spark.table(buildings_table).select("building_id")
-    rows = prepare_input(spark, spec, input_path).join(
-        present, "building_id", "left_semi"
-    )
-
-    def geometry_rows(role: str, purpose: str, selected: bool, wkb: str) -> DataFrame:
-        return rows.select(
-            F.col("building_id"),
-            F.lit(role).alias("role"),
-            F.lit(purpose).alias("purpose"),
-            F.lit(selected).alias("is_selected_for_export"),
-            F.lit(None).cast("string").alias("alt_group_key"),
-            F.col(GEOM_REF).alias("source_ref"),
-            F.lit(TARGET_CRS).alias("crs"),
-            F.expr(native_geom_sql(wkb)).alias("geom"),
-            F.current_timestamp().alias("ingested_at"),
-        )
-
-    geoms = geometry_rows("point", "computation", True, POINT_WKB)
-    if spec.input.geometry.kind == "polygon":
-        geoms = geoms.unionByName(
-            geometry_rows("footprint", "display", False, FOOTPRINT_WKB)
-        )
-    geoms = geoms.select(geometry_id_expr().alias("geometry_id"), *geoms.columns)
-
+    geoms = build_geometries_df(spark, spec, input_path, catalog, namespace, branch)
     assert_no_geometry_id_collisions(geoms, spark.table(target))
     geoms.createOrReplaceTempView("_rqm_load_geometries")
     try:
@@ -684,13 +1124,12 @@ def merge_geometries(
             WHEN NOT MATCHED THEN INSERT *
             """
         )
-        # This source's geometries of its own buildings that the load no
-        # longer produces, and geometries (any source) of removed buildings.
+        # This source's geometries that the load no longer produces, and
+        # geometries (any source) of removed buildings.
         stale = f"""
             SELECT g.geometry_id FROM {target} g
-            JOIN {buildings_table} b ON g.building_id = b.building_id
             LEFT ANTI JOIN _rqm_load_geometries l ON g.geometry_id = l.geometry_id
-            WHERE {source_scope_sql(spec, "b")} AND {geometry_scope_sql(spec, "g")}
+            WHERE {geometry_scope_sql(spec, "g")}
             UNION
             SELECT g.geometry_id FROM {target} g
             LEFT ANTI JOIN {buildings_table} b ON g.building_id = b.building_id
@@ -706,11 +1145,7 @@ def merge_geometries(
     finally:
         spark.catalog.dropTempView("_rqm_load_geometries")
     return spark.sql(
-        f"""
-        SELECT COUNT(*) AS n FROM {target} g
-        JOIN {buildings_table} b ON g.building_id = b.building_id
-        WHERE {source_scope_sql(spec, "b")} AND {geometry_scope_sql(spec, "g")}
-        """
+        f"SELECT COUNT(*) AS n FROM {target} g WHERE {geometry_scope_sql(spec, 'g')}"
     ).collect()[0]["n"]
 
 
@@ -723,7 +1158,6 @@ def build_sidecar_df(
     `attributes` maps each sidecar key to `CAST(value AS STRING)`; keys whose
     value is NULL are left out.
     """
-    raw, _ = read_input(spark, spec, input_path)
     if not spec.sidecar:
         return spark.sql(
             "SELECT CAST(NULL AS BIGINT) AS building_id, CAST(NULL AS STRING) AS source_ref, "
@@ -731,7 +1165,7 @@ def build_sidecar_df(
             "CAST(NULL AS MAP<STRING, STRING>) AS attributes, "
             "CAST(NULL AS TIMESTAMP) AS ingested_at"
         ).limit(0)
-    record_id, building_id = identity_columns(spec)
+    raw, _ = read_input(spark, spec, input_path)
     entries = F.array(
         *[
             F.struct(
@@ -744,15 +1178,12 @@ def build_sidecar_df(
     attributes = F.map_from_entries(F.filter(entries, lambda e: e["value"].isNotNull()))
     rows = raw.select(
         F.lit(spec.source_ref).alias("source_ref"),
-        record_id.alias("source_record_id"),
-        *([building_id.alias("building_id")] if building_id is not None else []),
+        native_id(raw, spec.id.column).alias("source_record_id"),
         attributes.alias("attributes"),
+    ).withColumn(
+        "building_id",
+        source_building_id_expr(F.col("source_ref"), F.col("source_record_id")),
     )
-    if building_id is None:
-        rows = rows.withColumn(
-            "building_id",
-            source_building_id_expr(F.col("source_ref"), F.col("source_record_id")),
-        )
     return rows.where(F.size("attributes") > 0).select(
         "building_id",
         "source_ref",
@@ -985,28 +1416,52 @@ def load_source(
 
     Validates the input, registers the spec (`source_specs`) and the source
     (`sources`), then MERGEs its buildings, sidecar attributes, lineage, and
-    geometries as a full replacement of that source only. `version` is the
-    version the load will be committed as, recorded in `building_lineage`
-    for the buildings the load changed (else the next `commit_version` fills
-    it in). Returns `source_ref`,
-    `n_input`, `n_buildings`, `n_source_attributes`, `n_lineage`, and
-    `n_geometries` (the source's rows at the branch head), `n_null_cbfips`,
-    and `unmapped_codes` (`crosswalk_gaps`).
+    geometries as a full replacement of that source only. A geometry-only
+    spec (`attach_to`) MERGEs only its geometries onto the other source's
+    buildings. `version` is the version the load will be committed as,
+    recorded in `building_lineage` for the buildings the load changed (else
+    the next `commit_version` fills it in). Returns `source_ref`, `n_input`,
+    `n_buildings`, `n_source_attributes`, `n_lineage`, and `n_geometries`
+    (the source's rows at the branch head), `n_null_census_block`,
+    `n_unmatched` (layer keys skipped with `on_unmatched: skip`),
+    `unmapped_codes` (`crosswalk_gaps`), and `unreferenced_columns`.
     """
     require_branch(spark, catalog, branch, namespace)
-    stats = validate_input(spark, spec, input_path)
+    stats = {"n_input": 0, "n_null_census_block": 0}
+    n_unmatched = 0
+    if not spec.is_geometry_only:
+        stats = validate_input(spark, spec, input_path)
+    else:
+        # Attached geometries match buildings already on the branch, so
+        # they are validated before anything (even the registry) is written.
+        get_source(spark, catalog, spec.attach_to, namespace)
+        for i in range(len(spec.geometries)):
+            layer = validate_layer(
+                spark, spec, input_path, i, catalog, namespace, branch
+            )
+            n_unmatched += layer["n_unmatched"]
+            stats["n_input"] += layer["n_rows"]
     register_spec(spark, spec, catalog, namespace)
     register_source(spark, spec, catalog, namespace)
-    before = buildings_snapshot(spark, catalog, namespace, branch)
-    n_buildings = merge_buildings(
-        spark, spec, input_path, catalog, namespace, branch, validate=False
-    )
-    n_sidecar = merge_source_attributes(
-        spark, spec, input_path, catalog, namespace, branch
-    )
-    n_lineage = merge_building_lineage(
-        spark, spec, catalog, namespace, branch, version, since=before
-    )
+    n_buildings = n_sidecar = n_lineage = 0
+    if not spec.is_geometry_only:
+        before = buildings_snapshot(spark, catalog, namespace, branch)
+        n_buildings = merge_buildings(
+            spark, spec, input_path, catalog, namespace, branch, validate=False
+        )
+        n_sidecar = merge_source_attributes(
+            spark, spec, input_path, catalog, namespace, branch
+        )
+        n_lineage = merge_building_lineage(
+            spark, spec, catalog, namespace, branch, version, since=before
+        )
+    # Layers of the source's own buildings are matched after they are merged.
+    for i, entry in enumerate(spec.geometries):
+        if entry.layer is not None and not spec.is_geometry_only:
+            layer = validate_layer(
+                spark, spec, input_path, i, catalog, namespace, branch
+            )
+            n_unmatched += layer["n_unmatched"]
     n_geometries = merge_geometries(spark, spec, input_path, catalog, namespace, branch)
     return {
         "source_ref": spec.source_ref,
@@ -1015,7 +1470,9 @@ def load_source(
         "n_source_attributes": n_sidecar,
         "n_lineage": n_lineage,
         "n_geometries": n_geometries,
+        "n_unmatched": n_unmatched,
         "unmapped_codes": crosswalk_gaps(spark, spec, input_path),
+        "unreferenced_columns": unreferenced_columns(spark, spec, input_path),
     }
 
 
@@ -1030,9 +1487,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--spec", type=Path, required=True, help="Source spec (YAML).")
     ap.add_argument(
-        "--input", type=Path, required=True, help="Input file (or parquet directory)."
+        "--input",
+        type=Path,
+        required=True,
+        help="Input file, parquet directory, GeoPackage, or FileGDB (.gdb or .gdb.zip).",
     )
     add_session_arguments(ap)
+    ap.add_argument(
+        "--partition",
+        type=_key_value,
+        action="append",
+        default=[],
+        metavar="TABLE=SPEC",
+        help="Override a table's partition spec at creation, e.g. "
+        "'geometries=bucket(16, building_id)' or 'buildings=none'; repeatable.",
+    )
+    ap.add_argument(
+        "--write-order",
+        type=_key_value,
+        action="append",
+        default=[],
+        metavar="TABLE=COLUMNS",
+        help="Override a table's write sort order at creation, e.g. "
+        "'buildings=census_block, longitude'; repeatable.",
+    )
     versioning = ap.add_argument_group(
         "versioning", "Record the load as a named inventory version (Iceberg tag)."
     )
@@ -1071,7 +1549,9 @@ def main(argv: list[str] | None = None) -> int:
     spark = build_spark(settings_from_args(args))
     cat, ns, branch = args.catalog, args.namespace, args.branch
     try:
-        apply_schema(spark, cat, namespace=ns)
+        apply_schema(
+            spark, cat, layouts_from_args(args.partition, args.write_order), ns
+        )
         if args.version:
             from versioning import ensure_version_available
 
@@ -1083,10 +1563,22 @@ def main(argv: list[str] | None = None) -> int:
             f"{result['n_source_attributes']} sidecar rows from {result['n_input']} "
             f"input rows into branch {branch!r} (spec {spec.sha256[:12]})."
         )
-        if result["n_null_cbfips"]:
+        if result["n_null_census_block"]:
             print(
-                f"warning: {result['n_null_cbfips']} rows have no cbfips and land in "
-                "the NULL state partition.",
+                f"warning: {result['n_null_census_block']} rows have no (or a blank) census_block "
+                "and land in the NULL state_fips partition unless state_fips is mapped.",
+                file=sys.stderr,
+            )
+        if result["n_unmatched"]:
+            print(
+                f"warning: {result['n_unmatched']} geometry keys matched no building "
+                "and were skipped (on_unmatched: skip).",
+                file=sys.stderr,
+            )
+        if result["unreferenced_columns"]:
+            print(
+                "note: input columns the spec does not read (map them in fields or "
+                f"sidecar to keep them): {result['unreferenced_columns']}",
                 file=sys.stderr,
             )
         for target, codes in result["unmapped_codes"].items():

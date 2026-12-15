@@ -184,11 +184,11 @@ CREATE = "CREATE TABLE IF NOT EXISTS rqm.buildings (a INT) USING iceberg TBLPROP
 
 def test_layout_sql_partition_and_order() -> None:
     layout = TableLayout(
-        partition_by=("truncate(2, cbfips)",), write_order=("cbfips", "x")
+        partition_by=("state_fips",), write_order=("census_block", "longitude")
     )
     assert layout_sql(CREATE, layout) == [
-        f"{CREATE}\nPARTITIONED BY (truncate(2, cbfips))",
-        "ALTER TABLE rqm.buildings WRITE ORDERED BY cbfips, x",
+        f"{CREATE}\nPARTITIONED BY (state_fips)",
+        "ALTER TABLE rqm.buildings WRITE ORDERED BY census_block, longitude",
     ]
 
 

@@ -1,12 +1,13 @@
 """Integration tests for multi-source inventories (ADR-multi-source).
 
-A slice of the NSI sample is loaded as `v1`, then synthetic sources from
+A slice of the NSI sample is loaded through its spec as `v1`, then
+synthetic sources from
 `tools/synthetic_sources.py` side by side: a county assessor roll
 (GeoPackage polygons in EPSG:2276) as `v2` and a field survey (CSV lon / lat)
 as `v3`. Later tests reload sources, branch, merge, and export on top of
 those. Tests run in file order and share one scratch warehouse
 (`test/warehouse-multisource-pytest`, catalog `rqmm`) in the session from
-conftest.py. The last test migrates a separate pre-feature warehouse.
+conftest.py. The last test checks that a pre-1.0 warehouse is refused.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ TEST_DIR = Path(__file__).resolve().parent
 REPO = TEST_DIR.parent
 SPECS = REPO / "test" / "data" / "sources"
 WAREHOUSE = TEST_DIR / "warehouse-multisource-pytest"
-MIGRATION_WAREHOUSE = TEST_DIR / "warehouse-migration-pytest"
+LEGACY_WAREHOUSE = TEST_DIR / "warehouse-legacy-pytest"
 CATALOG = "rqmm"
 N_NSI = 3000
 N_PARCELS = 150
@@ -31,18 +32,14 @@ N_SURVEY = 80
 
 pytest.importorskip("pyspark")
 
+from conftest import NSI_SPEC
 from ingest_nsi import (  # type: ignore[import-not-found]
     BUILDINGS_CAST,
-    BUILDINGS_COLUMNS,
     NAMESPACE,
+    SchemaVersionError,
     SparkSettings,
     apply_schema,
     assert_no_building_id_collisions,
-    geometry_id_expr,
-    load_buildings,
-    load_geometries,
-    native_geom_sql,
-    ref_snapshot_id,
     sedona_geom_sql,
     source_building_id_sql,
     spark_conf,
@@ -54,7 +51,7 @@ from ingest_source import (  # type: ignore[import-not-found]
     load_source,
 )
 from pyspark.sql import functions as F
-from sources import load_spec, nsi_spec, parse_spec  # type: ignore[import-not-found]
+from sources import load_spec, parse_spec  # type: ignore[import-not-found]
 from synthetic_sources import (  # type: ignore[import-not-found]
     UNMAPPED_LANDUSE,
     generate_all,
@@ -112,20 +109,8 @@ def by_source(spark, table: str) -> dict[str, int]:
 
 
 def load_nsi(m, parquet: Path, version: str | None = None, **kw) -> dict | None:
-    load_buildings(m.spark, parquet, CATALOG, version=version)
-    load_geometries(m.spark, parquet, CATALOG)
-    if version is None:
-        return None
-    return commit_version(
-        m.spark,
-        CATALOG,
-        version,
-        editor="pytest",
-        source_ref="NSI",
-        source_uri=str(parquet),
-        source_sha256=file_sha256(parquet),
-        **kw,
-    )
+    """Load NSI through its spec, like any source; returns the commit info."""
+    return load(m, m.nsi_spec, parquet, version, **kw).get("version")
 
 
 def load(m, spec, path, version: str | None = None, branch: str = "main", **kw):
@@ -162,6 +147,7 @@ def m(spark_session, nsi_parquet: Path, tmp_path_factory):
         nsi_full=nsi_parquet,
         work=work,
         syn=synthetic,
+        nsi_spec=load_spec(NSI_SPEC),
         assessor=load_spec(SPECS / "county-assessor.yaml"),
         survey=load_spec(SPECS / "field-survey-2025.yaml"),
         riverbend=load_spec(SPECS / "project-riverbend.yaml"),
@@ -184,8 +170,8 @@ def test_sources_load_side_by_side(m) -> None:
     assert m.assessor_r1["n_geometries"] == 2 * N_PARCELS  # point + footprint
     assert m.survey_r1["n_geometries"] == N_SURVEY
     assert m.assessor_r1["unmapped_codes"] == {
-        "occtype": {UNMAPPED_LANDUSE: 3},
-        "st_damcat": {UNMAPPED_LANDUSE: 3},
+        "occupancy_type": {UNMAPPED_LANDUSE: 3},
+        "damage_category": {UNMAPPED_LANDUSE: 3},
     }
     # Each version adds exactly one source on top of its parent.
     v2, v3 = (get_version(m.spark, CATALOG, v) for v in ("v2", "v3"))
@@ -215,17 +201,20 @@ def test_building_ids_are_disjoint_and_stable(m) -> None:
     row = m.spark.sql(
         f"""
         SELECT
-          SUM(CASE WHEN source_ref = 'NSI' AND NOT (building_id <=> fd_id) THEN 1 ELSE 0 END) AS nsi_bad,
-          SUM(CASE WHEN source_ref = 'NSI' AND building_id <= 0 THEN 1 ELSE 0 END) AS nsi_neg,
-          SUM(CASE WHEN source_ref <> 'NSI' AND building_id >= 0 THEN 1 ELSE 0 END) AS other_pos,
-          SUM(CASE WHEN source_ref <> 'NSI' AND NOT (building_id <=>
+          SUM(CASE WHEN building_id >= 0 THEN 1 ELSE 0 END) AS positive,
+          SUM(CASE WHEN NOT (building_id <=>
                 {source_building_id_sql("source_ref", "source_record_id")}) THEN 1 ELSE 0 END) AS hash_bad,
-          SUM(CASE WHEN source_ref = 'NSI' AND NOT (source_record_id <=> CAST(fd_id AS STRING)) THEN 1 ELSE 0 END) AS rec_bad,
           COUNT(*) - COUNT(DISTINCT building_id) AS dupes
         FROM {t("buildings")}
         """
     ).collect()[0]
     assert row.asDict() == dict.fromkeys(row.asDict(), 0)
+    fd_id = int(pq.read_table(m.nsi, columns=["fd_id"])["fd_id"][0].as_py())
+    nsi = m.spark.sql(
+        f"SELECT building_id FROM {t('buildings')} WHERE source_ref = 'NSI' "
+        f"AND source_record_id = '{fd_id}'"
+    ).collect()
+    assert [r["building_id"] for r in nsi] == [hashed_id(m.spark, "NSI", str(fd_id))]
     parcel = next(iter(m.syn.assessor.nsi_fd_id))
     ids = m.spark.sql(
         f"SELECT building_id FROM {t('buildings')} WHERE source_record_id = '{parcel}'"
@@ -250,15 +239,19 @@ def test_assessor_fields_are_mapped(m) -> None:
     for parcel, src in raw.iterrows():
         row = rows[parcel]
         if src.LANDUSE in occupancy:
-            assert row["occtype"] == occupancy[src.LANDUSE], parcel
+            assert row["occupancy_type"] == occupancy[src.LANDUSE], parcel
         if src.LANDUSE == UNMAPPED_LANDUSE:
-            assert row["st_damcat"] is None  # no default for st_damcat
-        assert row["found_type"] == foundation.get(src.FOUND), parcel
-        if src.FFE_IN == src.FFE_IN:  # not NaN
-            assert row["found_ht"] == pytest.approx(src.FFE_IN / 12.0, abs=1e-5)
-        assert row["val_struct"] == pytest.approx(src.IMPR_VAL)
-        assert row["cbfips"] == src.BLOCK_GEOID
-        assert row["fd_id"] is None and row["pop2amu65"] is None
+            assert row["damage_category"] is None  # no default for it
+        assert row["foundation_type"] == foundation.get(src.FOUND), parcel
+        if src.FFE_IN == src.FFE_IN:  # not NaN; `unit: in` converts to feet
+            assert row["first_floor_height"] == pytest.approx(
+                src.FFE_IN / 12.0, abs=1e-5
+            )
+        assert row["building_cost"] == pytest.approx(src.IMPR_VAL)
+        assert row["census_block"] == src.BLOCK_GEOID
+        if src.BLOCK_GEOID:
+            assert row["county_fips"] == src.BLOCK_GEOID[:5]
+        assert row["inventory_cost"] is None and row["value_basis"] is None
 
 
 def test_polygons_get_footprint_and_point_on_surface(m) -> None:
@@ -292,7 +285,7 @@ def test_polygons_get_footprint_and_point_on_surface(m) -> None:
 def test_crs_transform_matches_the_source_structures(m) -> None:
     """Footprints were drawn in EPSG:2276 around NSI points; after the
     transform to EPSG:3857 their point on surface lands on those points, and
-    x / y are WGS84 lon / lat like NSI's.
+    longitude / latitude are WGS84 like NSI's x / y.
     """
     import shapely
 
@@ -303,7 +296,8 @@ def test_crs_transform_matches_the_source_structures(m) -> None:
     }
     rows = m.spark.sql(
         f"""
-        SELECT b.source_record_id, b.x, b.y, spark_st_asbinary(g.geom) AS wkb
+        SELECT b.source_record_id, b.longitude AS x, b.latitude AS y,
+               spark_st_asbinary(g.geom) AS wkb
         FROM {t("buildings")} b JOIN {t("geometries")} g ON g.building_id = b.building_id
         WHERE b.source_ref = 'COUNTY-ASSESSOR' AND g.role = 'point'
         """
@@ -327,14 +321,20 @@ def test_sparse_survey_mapping(m) -> None:
     assert len(rows) == N_SURVEY
     for row in rows:
         src = raw[row["source_record_id"]]
-        assert row["found_ht"] == pytest.approx(float(src["FFH_FT"]), abs=1e-5)
-        assert (row["x"], row["y"]) == (
+        assert row["first_floor_height"] == pytest.approx(
+            float(src["FFH_FT"]), abs=1e-5
+        )
+        assert (row["longitude"], row["latitude"]) == (
             pytest.approx(float(src["LON"]), abs=1e-9),
             pytest.approx(float(src["LAT"]), abs=1e-9),
         )
-        assert row["occtype"] in ("RES1", "COM1", "IND2")
-    mapped = {"found_ht", "found_type", "num_story", "occtype", "st_damcat", "cbfips"}
-    unmapped = [c for c in BUILDINGS_CAST if c not in mapped | {"x", "y"}]
+        assert row["occupancy_type"] in ("RES1", "COM1", "IND2")
+    mapped = {
+        "first_floor_height", "foundation_type", "number_stories",
+        "occupancy_type", "damage_category", "census_block",
+    }  # fmt: skip
+    derived = {"longitude", "latitude", "state_fips", "county_fips"}
+    unmapped = [c for c in BUILDINGS_CAST if c not in mapped | derived]
     nulls = m.spark.sql(
         f"SELECT {', '.join(f'COUNT({c}) AS {c}' for c in unmapped)} "
         f"FROM {t('buildings')} WHERE source_ref = 'FIELD-SURVEY-2025'"
@@ -370,8 +370,8 @@ def test_scoped_reload_touches_only_its_source(m) -> None:
         )
         assert r["change_kind"] == expected
         if expected == "modified":
-            assert "found_ht" in r["changed_columns"]
-            assert set(r["changed_columns"]) <= {"found_ht", "val_struct"}
+            assert "first_floor_height" in r["changed_columns"]
+            assert set(r["changed_columns"]) <= {"first_floor_height", "building_cost"}
 
     after = by_source(m.spark, t("buildings"))
     assert after["NSI"] == before["NSI"]
@@ -474,8 +474,8 @@ def test_invariants_catch_identity_violations(m) -> None:
     drop_branch(spark, CATALOG, "broken")
     assert problems == [
         (
-            "2 non-NSI buildings whose building_id is not the hash of "
-            "(source_ref, source_record_id)"
+            "2 buildings whose building_id is not the hash of "
+            "(source_ref, source_record_id) (rule 7)"
         ),
         "1 buildings whose source_ref is not in sources",
         "1 building_lineage rows whose source_ref differs from their building's",
@@ -505,15 +505,21 @@ def test_bad_inputs_are_refused_before_writing(m, tmp_path: Path) -> None:
         "id": {"column": "ID"},
     }
     spec = parse_spec(
-        {**base, "fields": {"occtype": {"from": "USE", "map": {"Shop": "COM1"}}}}
+        {**base, "fields": {"occupancy_type": {"from": "USE", "map": {"Shop": "COM1"}}}}
     )
     with pytest.raises(ValueError) as err:
         load_source(spark, spec, path, CATALOG)
     message = str(err.value)
-    for expected in ("NULL id", "duplicate ids", "no geometry", "NULL occtype"):
+    for expected in ("NULL id", "duplicate ids", "no geometry", "NULL occupancy_type"):
         assert expected in message
     missing = parse_spec(
-        {**base, "fields": {"occtype": {"default": "RES1"}, "found_ht": "FFH"}}
+        {
+            **base,
+            "fields": {
+                "occupancy_type": {"default": "RES1"},
+                "first_floor_height": "FFH",
+            },
+        }
     )
     with pytest.raises(ValueError, match=r"columns \['FFH'\]"):
         load_source(spark, missing, path, CATALOG)
@@ -538,7 +544,7 @@ def test_text_numbers_cast_and_bad_values_fail_before_writing(
             "geometry": {"kind": "point", "lon": "LON", "lat": "LAT"},
         },
         "id": {"column": "ID"},
-        "fields": {"occtype": {"default": "RES1"}, "num_story": "STORIES"},
+        "fields": {"occupancy_type": {"default": "RES1"}, "number_stories": "STORIES"},
     }
     good = tmp_path / "good.csv"
     good.write_text("ID,LON,LAT,STORIES\na,-96.4,32.9,2.0\nb,-96.41,32.91, 3 \n")
@@ -547,9 +553,9 @@ def test_text_numbers_cast_and_bad_values_fail_before_writing(
         spec = parse_spec({**base, "source_ref": "TEXT-CSV"})
         load_source(spark, spec, good, CATALOG, branch="text-csv")
         stories = {
-            r["source_record_id"]: r["num_story"]
+            r["source_record_id"]: r["number_stories"]
             for r in spark.sql(
-                f"SELECT source_record_id, num_story FROM {t('buildings', 'text-csv')} "
+                f"SELECT source_record_id, number_stories FROM {t('buildings', 'text-csv')} "
                 "WHERE source_ref = 'TEXT-CSV'"
             ).collect()
         }
@@ -569,7 +575,7 @@ def test_text_numbers_cast_and_bad_values_fail_before_writing(
 
 
 def test_wkb_passthrough_still_checks_geometry_type(m, tmp_path: Path) -> None:
-    """EPSG:3857 WKB points skip Sedona, but non-NSI sources still get the
+    """EPSG:3857 WKB points pass through byte for byte, but still get the
     rule 3 geometry-type check.
     """
     import pyarrow as pa
@@ -598,7 +604,7 @@ def test_wkb_passthrough_still_checks_geometry_type(m, tmp_path: Path) -> None:
                 "geometry": {"kind": "point", "column": "geometry"},
             },
             "id": {"column": "ID"},
-            "fields": {"occtype": {"default": "RES1"}},
+            "fields": {"occupancy_type": {"default": "RES1"}},
         }
     )
     with pytest.raises(ValueError, match="1 geometries are not ST_Point"):
@@ -615,7 +621,11 @@ def test_gpkg_pyogrio_fallback_matches_sedona(m, monkeypatch) -> None:
     def rows():
         frame = prepare_input(m.spark, m.assessor, m.syn.assessor.release1)
         return {
-            r["building_id"]: (r["occtype"], r["found_ht"], bytes(r[POINT_WKB]))
+            r["building_id"]: (
+                r["occupancy_type"],
+                r["first_floor_height"],
+                bytes(r[POINT_WKB]),
+            )
             for r in frame.collect()
         }
 
@@ -633,9 +643,9 @@ def test_gpkg_pyogrio_fallback_matches_sedona(m, monkeypatch) -> None:
     assert fallback.keys() == with_sedona.keys() and len(fallback) == N_PARCELS
     import shapely
 
-    for building_id, (occtype, found_ht, wkb) in fallback.items():
+    for building_id, (occupancy, ffh, wkb) in fallback.items():
         expected = with_sedona[building_id]
-        assert (occtype, found_ht) == expected[:2]
+        assert (occupancy, ffh) == expected[:2]
         assert shapely.from_wkb(wkb).distance(shapely.from_wkb(expected[2])) < 1e-6
 
 
@@ -673,8 +683,8 @@ def test_existing_sources_have_lineage(m) -> None:
     """Every building has one lineage row naming the spec and the version of
     the last load that changed it: a reload moves only the buildings it
     added or modified (assessor release 2), and a reload that only removes
-    buildings (NSI v5) moves none. A source without a sidecar block writes
-    no source_attributes rows.
+    buildings (NSI v5) moves none. NSI's spec keeps its non-canonical fields
+    in the sidecar; sources without a sidecar block write no rows.
     """
     spark = m.spark
     truth = m.syn.assessor
@@ -688,7 +698,7 @@ def test_existing_sources_have_lineage(m) -> None:
     }
     buildings = by_source(spark, t("buildings"))
     assert lineage == {
-        ("NSI", "v1", nsi_spec().sha256): buildings["NSI"],
+        ("NSI", "v1", m.nsi_spec.sha256): buildings["NSI"],
         ("COUNTY-ASSESSOR", "v2", m.assessor.sha256): buildings["COUNTY-ASSESSOR"]
         - len(moved),
         ("COUNTY-ASSESSOR", "v4", m.assessor.sha256): len(moved),
@@ -703,10 +713,10 @@ def test_existing_sources_have_lineage(m) -> None:
         if r["source_version_name"] == "v4"
     }
     assert assessor_v4 == moved
-    assert spark.table(t("source_attributes")).count() == 0
+    assert by_source(spark, t("source_attributes")) == {"NSI": buildings["NSI"]}
     specs = {r["spec_sha256"]: r for r in spark.table(t("source_specs")).collect()}
     assert {
-        nsi_spec().sha256,
+        m.nsi_spec.sha256,
         m.assessor.sha256,
         m.survey.sha256,
         m.riverbend.sha256,
@@ -749,7 +759,9 @@ def test_load_with_sidecar(m) -> None:
     source = get_source(spark, CATALOG, MILLIMAN)
     assert dict(source["sidecar_schema"]) == m.milliman.sidecar_schema
     assert source["spec_sha256"] == m.milliman.sha256
-    assert get_source(spark, CATALOG, "NSI")["sidecar_schema"] is None
+    assert dict(get_source(spark, CATALOG, "NSI")["sidecar_schema"]) == (
+        m.nsi_spec.sidecar_schema
+    )
     lineage = sidecar_rows(spark, "building_lineage", MILLIMAN)
     assert {(r["source_version_name"], r["spec_sha256"]) for r in lineage.values()} == {
         ("v7", m.milliman.sha256)
@@ -839,7 +851,7 @@ def test_reload_with_new_spec_registers_it(m, tmp_path: Path) -> None:
     data = yaml.safe_load((SPECS / "milliman-2026q1.yaml").read_text())
     del data["sidecar"]["fields"]["deductible_pct"]
     # Condos map to another occupancy; every other building keeps its values.
-    data["fields"]["occtype"]["map"]["CONDO"] = "RES3B"
+    data["fields"]["occupancy_type"]["map"]["CONDO"] = "RES3B"
     path = tmp_path / "milliman-v2.yaml"
     path.write_text(yaml.safe_dump(data))
     spec = load_spec(path)
@@ -906,7 +918,12 @@ def test_reload_with_new_spec_registers_it(m, tmp_path: Path) -> None:
 
     assert "deductible_pct" in keys("v8")
     assert "deductible_pct" not in keys("v9")
-    assert read_version(spark, CATALOG, "v1", "source_attributes").count() == 0
+    assert (
+        read_version(spark, CATALOG, "v1", "source_attributes")
+        .where(F.col("source_ref") == MILLIMAN)
+        .count()
+        == 0
+    )
     assert read_version(spark, CATALOG, "v8", "building_lineage").where(
         f"source_ref = '{MILLIMAN}' AND spec_sha256 = '{m.milliman.sha256}'"
     ).count() == len(lineage)
@@ -1049,7 +1066,8 @@ def test_edits_and_merges_carry_sidecar_rows(m) -> None:
         f"SELECT building_id FROM {t('buildings')} WHERE source_ref = 'NSI' LIMIT 1"
     ).collect()[0]["building_id"]
     spark.sql(
-        f"UPDATE {t('buildings')} SET found_ht = 7.5 WHERE building_id = {nsi_building}"
+        f"UPDATE {t('buildings')} SET first_floor_height = 7.5 "
+        f"WHERE building_id = {nsi_building}"
     )
     # A sidecar-only correction on main: the merge keeps main's rows for it.
     kept_loc = min(truth.deductible_dropped)
@@ -1094,7 +1112,11 @@ def test_export_carries_sidecar_and_lineage(m, tmp_path: Path) -> None:
     assert spark.read.parquet(str(out)).count() == v8[MILLIMAN] + v8["NSI"]
     attributes = spark.read.parquet(str(out / SIDECAR_EXPORTS["source_attributes"]))
     lineage = spark.read.parquet(str(out / SIDECAR_EXPORTS["building_lineage"]))
-    assert manifest["n_source_attributes_rows"] == attributes.count() == v8[MILLIMAN]
+    assert (
+        manifest["n_source_attributes_rows"]
+        == attributes.count()
+        == v8[MILLIMAN] + v8["NSI"]
+    )
     assert manifest["n_lineage_rows"] == lineage.count() == v8[MILLIMAN] + v8["NSI"]
     expected = read_version(spark, CATALOG, "v8", "source_attributes")
     assert sorted(
@@ -1109,20 +1131,23 @@ def test_export_carries_sidecar_and_lineage(m, tmp_path: Path) -> None:
         == {
             r["spec_sha256"] for r in lineage.select("spec_sha256").distinct().collect()
         }
-        == {m.milliman.sha256, nsi_spec().sha256}
+        == {m.milliman.sha256, m.nsi_spec.sha256}
     )
     assert manifest["n_specs"] == 2
     assert manifest["specs_by_sha256"] == {
         m.milliman.sha256: MILLIMAN,
-        nsi_spec().sha256: "NSI",
+        m.nsi_spec.sha256: "NSI",
     }
-    assert manifest["sidecar_schema_by_source"] == {MILLIMAN: m.milliman.sidecar_schema}
+    assert manifest["sidecar_schema_by_source"] == {
+        MILLIMAN: m.milliman.sidecar_schema,
+        "NSI": m.nsi_spec.sidecar_schema,
+    }
     assert all(json.loads(s["spec_document"]) == s["spec"] for s in specs)
 
     plain = export_version(
         spark, CATALOG, "v8", tmp_path / "export-nsi", sources=["NSI"]
     )
-    assert "n_source_attributes_rows" not in plain  # NSI declares no sidecar
+    assert plain["n_source_attributes_rows"] == v8["NSI"]  # NSI's sidecar
     assert plain["n_lineage_rows"] == v8["NSI"]
     bare = export_version(
         spark, CATALOG, "v8", tmp_path / "export-bare", include_lineage=False,
@@ -1132,187 +1157,24 @@ def test_export_carries_sidecar_and_lineage(m, tmp_path: Path) -> None:
     assert not (tmp_path / "export-bare" / SIDECAR_EXPORTS["source_specs"]).exists()
 
 
-def test_pre_feature_warehouse_is_migrated(m, tmp_path: Path) -> None:
-    """A warehouse written before multi-source support (no source columns,
-    no `sources` table) migrates in place: old versions read as NSI, diffs
-    across the migration are empty, and new sources load beside NSI.
-    """
-    spark, cat = m.spark, "rqmmig"
-    add_catalog(spark, cat, MIGRATION_WAREHOUSE)
-    apply_schema(spark, cat)
-    b, g, v = (
-        t("buildings", catalog=cat),
-        t("geometries", catalog=cat),
-        t("inventory_versions", catalog=cat),
-    )
-    # Recreate the pre-feature schema and write it the way the old loader did.
-    for column in ("source_ref", "source_record_id"):
-        spark.sql(f"ALTER TABLE {b} DROP COLUMN {column}")
-    for column in (
-        "source_ref",
-        "source_attributes_snapshot_id",
-        "building_lineage_snapshot_id",
-    ):
-        spark.sql(f"ALTER TABLE {v} DROP COLUMN {column}")
-    for table in ("sources", "source_specs", "source_attributes", "building_lineage"):
-        spark.sql(f"DROP TABLE {t(table, catalog=cat)} PURGE")
-    parquet = tmp_path / "nsi-500.parquet"
-    pq.write_table(pq.read_table(m.nsi).slice(0, 500), parquet)
-    raw = spark.read.parquet(str(parquet))
-    old_columns = [
-        c for c in BUILDINGS_COLUMNS if c not in ("source_ref", "source_record_id")
-    ]
-
-    raw.select(
-        *[F.col(c).cast(dt).alias(c) for c, dt in BUILDINGS_CAST.items()],
-        F.col("fd_id").cast("bigint").alias("building_id"),
-        F.current_timestamp().alias("ingested_at"),
-    ).select(*old_columns).writeTo(b).append()
-    geoms = raw.select(
-        F.col("fd_id").cast("bigint").alias("building_id"),
-        F.lit("point").alias("role"),
-        F.lit("computation").alias("purpose"),
-        F.lit(True).alias("is_selected_for_export"),
-        F.lit(None).cast("string").alias("alt_group_key"),
-        F.concat(F.lit("NSI-"), F.coalesce("source", F.lit("unknown"))).alias(
-            "source_ref"
-        ),
-        F.lit("EPSG:3857").alias("crs"),
-        F.expr(native_geom_sql("CAST(shape AS BINARY)")).alias("geom"),
-        F.current_timestamp().alias("ingested_at"),
-    )
-    geoms.select(geometry_id_expr().alias("geometry_id"), *geoms.columns).writeTo(
-        g
-    ).append()
-    snaps = {"buildings": ref_snapshot_id(spark, b, "main"),
-             "geometries": ref_snapshot_id(spark, g, "main")}  # fmt: skip
-    for table, fq in (("buildings", b), ("geometries", g)):
-        spark.sql(f"ALTER TABLE {fq} CREATE TAG `v0` AS OF VERSION {snaps[table]}")
+def test_pre_1_0_warehouse_is_refused(m) -> None:
+    """Data model 1.0 is a clean break (ADR-universal-building-schema): a
+    warehouse whose buildings table predates it is refused before anything
+    is written, rather than half-migrated."""
+    spark, cat = m.spark, "rqmlegacy"
+    add_catalog(spark, cat, LEGACY_WAREHOUSE)
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {cat}.{NAMESPACE}")
     spark.sql(
-        f"""
-        INSERT INTO {v} (version_name, parent_version, merged_version, branch, kind,
-            source_uri, source_sha256, editor, reason, buildings_snapshot_id,
-            geometries_snapshot_id, n_buildings, n_added, n_removed, n_changed, created_at)
-        VALUES ('v0', NULL, NULL, 'main', 'release', NULL, NULL, 'legacy', 'pre-feature',
-            {snaps["buildings"]}, {snaps["geometries"]}, 500, 500, 0, 0, current_timestamp())
-        """
+        f"CREATE TABLE {t('buildings', catalog=cat)} "
+        "(building_id BIGINT, fd_id BIGINT, occtype STRING) USING iceberg "
+        "TBLPROPERTIES ('format-version' = '3')"
     )
-    for table, fq in (("buildings", b), ("geometries", g)):
-        spark.sql(
-            f"ALTER TABLE {fq} CREATE BRANCH `legacy` AS OF VERSION {snaps[table]}"
-        )
-    # A second legacy release on main that corrected one building.
-    fixed = spark.sql(
-        f"SELECT MIN(building_id) AS id FROM {b} WHERE found_ht IS NOT NULL"
-    ).collect()[0]["id"]
-    spark.sql(f"UPDATE {b} SET found_ht = found_ht + 1 WHERE building_id = {fixed}")
-    fixed_snap = ref_snapshot_id(spark, b, "main")
-    for fq, sid in ((b, fixed_snap), (g, snaps["geometries"])):
-        spark.sql(f"ALTER TABLE {fq} CREATE TAG `v0b` AS OF VERSION {sid}")
-    spark.sql(
-        f"""
-        INSERT INTO {v} (version_name, parent_version, merged_version, branch, kind,
-            source_uri, source_sha256, editor, reason, buildings_snapshot_id,
-            geometries_snapshot_id, n_buildings, n_added, n_removed, n_changed, created_at)
-        VALUES ('v0b', 'v0', NULL, 'main', 'release', NULL, NULL, 'legacy', 'correction',
-            {fixed_snap}, {snaps["geometries"]}, 500, 0, 0, 1,
-            current_timestamp() + INTERVAL 1 SECOND)
-        """
-    )
-    spark.sql(
-        f"INSERT INTO {t('inventory_changes', catalog=cat)} "
-        f"VALUES ('v0b', {fixed}, 'modified', array('found_ht'))"
-    )
-
-    assert apply_schema(spark, cat) == {
-        "buildings": ["source_ref", "source_record_id"],
-        "inventory_versions": [
-            "source_ref",
-            "source_attributes_snapshot_id",
-            "building_lineage_snapshot_id",
-        ],
+    with pytest.raises(SchemaVersionError, match="clean break"):
+        apply_schema(spark, cat)
+    tables = {
+        r["tableName"] for r in spark.sql(f"SHOW TABLES IN {cat}.{NAMESPACE}").collect()
     }
-    assert apply_schema(spark, cat) == {}  # idempotent
-    assert spark.table(b).columns == BUILDINGS_COLUMNS
-    assert get_source(spark, cat, "NSI")["source_kind"] == "national_inventory"
-    # The NSI spec is registered and the NSI buildings get best-effort
-    # lineage on every branch: the last release in the branch's history that
-    # changed them (inventory_changes), else the root load. v0 is tagged on
-    # the sidecar tables at their empty root.
-    nsi = nsi_spec()
-    assert [
-        r["spec_sha256"] for r in spark.table(t("source_specs", catalog=cat)).collect()
-    ] == [nsi.sha256]
-    assert get_source(spark, cat, "NSI")["spec_sha256"] == nsi.sha256
-
-    def lineage_versions(branch: str = "main") -> dict[int, str]:
-        rows = spark.table(t("building_lineage", branch, cat)).collect()
-        assert {(r["source_ref"], r["spec_sha256"]) for r in rows} == {
-            ("NSI", nsi.sha256)
-        }
-        return {r["building_id"]: r["source_version_name"] for r in rows}
-
-    main_lineage = lineage_versions()
-    assert len(main_lineage) == 500 and main_lineage.pop(fixed) == "v0b"
-    assert set(main_lineage.values()) == {"v0"}
-    assert set(lineage_versions("legacy").values()) == {
-        "v0"
-    }  # v0b is not in its history
-    v0_row = get_version(spark, cat, "v0")
-    for table in ("source_attributes", "building_lineage"):
-        assert v0_row[f"{table}_snapshot_id"] is not None
-        assert read_version(spark, cat, "v0", table).count() == 0
-    v0 = read_version(spark, cat, "v0")
-    assert v0.columns == BUILDINGS_COLUMNS
-    assert (
-        v0.where(
-            "source_ref = 'NSI' AND source_record_id = CAST(fd_id AS STRING)"
-        ).count()
-        == 500
-    )
-    assert check_consistency(spark, cat) == []
-
-    # Reloading the NSI rows reverts the correction and rewrites only that
-    # building, whose lineage then points at the reload.
-    lineage_before = spark.table(t("building_lineage", catalog=cat)).collect()
-    load_buildings(spark, parquet, cat)
-    load_geometries(spark, parquet, cat)
-    info = commit_version(spark, cat, "v1", editor="pytest", source_ref="NSI")
-    assert (
-        info["parent_version"],
-        info["n_added"],
-        info["n_removed"],
-        info["n_changed"],
-    ) == (
-        "v0b",
-        0,
-        0,
-        1,
-    )
-    assert spark.table(b).where("source_ref IS NULL").count() == 499
-    after = {
-        r["building_id"]: r
-        for r in spark.table(t("building_lineage", catalog=cat)).collect()
-    }
-    assert after[fixed]["source_version_name"] == "v1"
-    for row in lineage_before:
-        if row["building_id"] != fixed:
-            assert after[row["building_id"]] == row  # not rewritten
-
-    load_source(spark, m.survey, m.syn.survey, cat)
-    info = commit_version(
-        spark, cat, "v2", editor="pytest", source_ref=m.survey.source_ref
-    )
-    assert (info["n_added"], info["n_removed"], info["n_changed"]) == (N_SURVEY, 0, 0)
-    assert diff_versions(spark, cat, "v0", "v1").count() == 0  # v1 reverted v0b
-    assert check_consistency(spark, cat) == []
-    # Branches created before the migration load sources like any other.
-    load_source(spark, m.survey, m.syn.survey, cat, branch="legacy", version="legacy-1")
-    commit_version(spark, cat, "legacy-1", editor="pytest", branch="legacy")
-    assert (
-        read_version(spark, cat, "legacy-1", "building_lineage")
-        .where(F.col("source_ref") == m.survey.source_ref)
-        .count()
-        == N_SURVEY
-    )
-    assert check_consistency(spark, cat) == []
+    assert tables == {"buildings"}
+    assert spark.table(t("buildings", catalog=cat)).columns == [
+        "building_id", "fd_id", "occtype"
+    ]  # fmt: skip

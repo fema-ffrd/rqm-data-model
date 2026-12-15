@@ -12,10 +12,10 @@ input:
   geometry: {kind: point, column: geometry}
 id: {column: LOT_NO}
 fields:
-  occtype: {from: USE, map: {SFR: RES1, TH: RES3A, RETAIL: COM1}}
-  st_damcat: {from: USE, map: {SFR: RES, TH: RES, RETAIL: COM}}
-  val_struct: PLANNED_VALUE
-  found_ht: FIN_FLOOR_FT
-  found_type: FOUND
-  num_story: STORIES
-  cbfips: BLOCK_GEOID
+  occupancy_type: {from: USE, map: {SFR: RES1, TH: RES3A, RETAIL: COM1}}
+  damage_category: {from: USE, map: {SFR: RES, TH: RES, RETAIL: COM}}
+  building_cost: PLANNED_VALUE
+  first_floor_height: FIN_FLOOR_FT
+  foundation_type: FOUND
+  number_stories: STORIES
+  census_block: BLOCK_GEOID

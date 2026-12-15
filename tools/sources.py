@@ -1,37 +1,43 @@
-"""Source mapping specs: how a building inventory maps onto `buildings`
-(ADR-multi-source).
+"""Source mapping specs: how a building inventory maps onto the universal
+building schema (ADR-universal-building-schema, ADR-multi-source).
 
-Every inventory (NSI, a county assessor roll, a field survey, a project
-inventory, ...) is loaded side by side into `buildings`, scoped by its
-`source_ref`, using the NSI field set as the shared column schema. One
-declarative YAML spec per source says how to read its file and how its
-columns, codes, units, CRS, and ids map onto that schema:
+Every inventory -- the National Structure Inventory, a county assessor roll,
+a field survey, a commercial portfolio, a footprint or 3D-model collection --
+is loaded side by side into `buildings`, scoped by its `source_ref`, through
+one user-provided declarative YAML spec. No source is built in or privileged:
+a new NSI release whose columns were renamed needs a new spec, not a schema
+change. A spec says how to read the source's file and how its columns, codes,
+units, CRS, ids, and geometries map onto the canonical columns:
 
     source_ref: COUNTY-ASSESSOR          # dataset lineage, stable across releases
     source_name: Example County Assessor Parcels
     source_kind: local_inventory         # enum source_kind
     description: ...
     input:
-      format: gpkg                       # parquet | geoparquet | csv | gpkg
-      layer: parcels                     # gpkg only
+      format: gpkg                       # parquet | geoparquet | csv | gpkg | filegdb
+      layer: parcels                     # gpkg / filegdb only
       crs: EPSG:2276
-      geometry: {kind: polygon, column: geom}    # or {kind: point, lon: LON, lat: LAT}
+      geometry: {kind: polygon, column: geom}  # point (column or lon + lat) |
+                                               # polygon | surface_3d
     id: {column: PARCEL_ID}
     fields:                              # target buildings column -> rule
-      occtype:    {from: LANDUSE, map: {A1: RES1, F1: COM1}, default: RES1}
-      val_struct: {expr: "IMPR_VAL * 1.0"}   # Spark SQL expression
-      found_ht:   {expr: "FFE_IN / 12.0"}    # unit conversion
-      num_story:  STORIES                    # shorthand for {from: STORIES}
+      occupancy_type: {from: LANDUSE, map: {A1: RES1, F1: COM1}, default: RES1}
+      building_cost: {expr: "IMPR_VAL * 1.0"}    # Spark SQL expression
+      first_floor_height: {from: FFE_IN, unit: in}   # converted to feet
+      number_stories: STORIES                    # shorthand for {from: STORIES}
 
 A field rule is exactly one of `from` (rename), `expr` (Spark SQL
 expression over the input columns), or `from` + `map` (code crosswalk),
 optionally with a `default` that replaces NULL (a rule with only a
-`default` is a constant). Values are cast to the `buildings` column type;
-unmapped fields are NULL. `x` / `y` (WGS84 lon / lat), when not mapped, are
-derived from the computation point. `expr` is executed by Spark SQL, so a
-spec is trusted configuration, like code.
+`default` is a constant) and, for the length and area columns of
+`CANONICAL_UNITS`, a `unit` the value is converted from (the `default` is
+in the canonical unit). Values are cast to the `buildings` column type;
+unmapped columns are NULL. `longitude` / `latitude` are always derived from
+the computation point, and `state_fips` / `county_fips`, when unmapped, from
+`census_block`. `expr` is executed by Spark SQL, so a spec is trusted
+configuration, like code.
 
-Source-native fields that have no `buildings` column can be carried through
+Source-native fields that have no `buildings` column are carried through
 verbatim into `source_attributes` (one `MAP<STRING, STRING>` row per
 building; ADR-source-sidecar-attributes) with an optional `sidecar:` block:
 
@@ -42,16 +48,33 @@ building; ADR-source-sidecar-attributes) with an optional `sidecar:` block:
         deductible_pct: DEDUCTIBLE_PCT               # shorthand for {from: ...}
 
 A sidecar rule is a plain passthrough: `from` plus an optional `type`
-(one of `SIDECAR_TYPES`, default `string`). Values are stored as
-`CAST(col AS STRING)`; readers cast back using the declared type, which is
-recorded in `sources.sidecar_schema`. A NULL input value drops the key from
-that building's map (present means the source had a value). Sidecar keys may
-not collide with a `buildings` column.
+(one of `SIDECAR_TYPES`, default `string`). Sidecar keys may not collide
+with a `buildings` column.
 
-`parse_spec` / `load_spec` validate a spec in pure Python, before Spark
-starts; `ingest_source` checks the input columns and ids at load time.
-`tools/sources/nsi.yaml` is the built-in NSI spec (identity mapping, native
-`fd_id` ids).
+Further representations of the same buildings come from a `geometries:`
+list: other geometry columns of the input rows, or other layers of a
+GeoPackage / FileGDB joined by `key` to the building's native id:
+
+    geometries:
+      - {layer: footprints, kind: polygon, key: BLDG_ID}         # footprint, lod 0
+      - {layer: models, kind: surface_3d, lod: 2, key: BLDG_ID}  # envelope_3d
+
+A *geometry-only* spec has no `id`, `fields`, `sidecar`, or
+`input.geometry`; it names another source with `attach_to`, and each of its
+`geometries:` entries attaches representations to that source's buildings
+by `key` (matched against their `source_record_id`):
+
+    source_ref: ROCKWALL-LOD
+    attach_to: NSI
+    input: {format: filegdb, crs: EPSG:3857}
+    geometries:
+      - {layer: Buildings_LOD1, kind: surface_3d, lod: 1, key: FD_ID}
+
+`surface_3d` geometries (MultiPatch, TIN, PolyhedralSurface, or
+MultiPolygon Z) are stored as MULTIPOLYGON Z surfaces with Z in meters
+(`z_unit: ft` converts). `parse_spec` / `load_spec` validate a spec in pure
+Python, before Spark starts; `ingest_source` checks the input columns, ids,
+and keys at load time.
 
 Every spec is identified by `spec_sha256`, the SHA-256 of its canonical
 JSON document (`canonical_document`): cosmetic YAML changes (key order,
@@ -67,22 +90,18 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import cache
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 HERE = Path(__file__).resolve().parent
-SPEC_DIR = HERE / "sources"
-NSI_SPEC_PATH = SPEC_DIR / "nsi.yaml"
-
-# Mirrors ingest_nsi.NSI_SOURCE_REF (kept import-free so specs validate
-# without importing PySpark).
-NSI_SOURCE_REF = "NSI"
 
 SOURCE_REF_RE = re.compile(r"^[A-Z0-9][A-Z0-9_.-]{0,63}$")
 EPSG_RE = re.compile(r"^EPSG:[1-9][0-9]{3,5}$")
+# Separates a source_ref from a subcode in geometries.source_ref
+# (`NSI:P`); not a source_ref character, so scopes never overlap.
+SUBCODE_SEPARATOR = ":"
 
 # Enum source_kind (data-dictionary.yaml).
 SOURCE_KINDS: tuple[str, ...] = (
@@ -94,54 +113,94 @@ SOURCE_KINDS: tuple[str, ...] = (
     "remote_sensing",
     "other",
 )
-INPUT_FORMATS: tuple[str, ...] = ("parquet", "geoparquet", "csv", "gpkg")
-GEOMETRY_KINDS: tuple[str, ...] = ("point", "polygon")
-# `hash`: building_id = xxhash64(source_ref, id) with the sign bit set.
-# `native`: building_id = the integer id itself (built-in NSI spec only).
-ID_SCHEMES: tuple[str, ...] = ("hash", "native")
+INPUT_FORMATS: tuple[str, ...] = ("parquet", "geoparquet", "csv", "gpkg", "filegdb")
+# Formats holding several named layers.
+CONTAINER_FORMATS: tuple[str, ...] = ("gpkg", "filegdb")
+GEOMETRY_KINDS: tuple[str, ...] = ("point", "polygon", "surface_3d")
+# Enum geometry_role, and the role each geometry kind is stored as.
+GEOMETRY_ROLES: tuple[str, ...] = ("point", "footprint", "envelope_3d")
+KIND_ROLES: Mapping[str, str] = {
+    "point": "point",
+    "polygon": "footprint",
+    "surface_3d": "envelope_3d",
+}
+# Enum geometry_purpose. Only the primary geometry yields the computation
+# point; `geometries:` entries carry the other purposes.
+GEOMETRY_PURPOSES: tuple[str, ...] = ("computation", "hazard_sampling", "display", "qc")
+# Levels of detail (CityGML-style) allowed per role, and the default.
+ROLE_LODS: Mapping[str, tuple[int, ...]] = {
+    "point": (0,),
+    "footprint": (0,),
+    "envelope_3d": (1, 2, 3),
+}
+Z_UNITS: Mapping[str, float] = {"m": 1.0, "ft": 0.3048}  # factor to meters
+ON_UNMATCHED: tuple[str, ...] = ("error", "skip")
 
 # Enums of the coded buildings columns (data-dictionary.yaml `enums:`).
-OCCTYPE_CODES: tuple[str, ...] = (
+OCCUPANCY_TYPE_CODES: tuple[str, ...] = (
     "RES1", "RES2", "RES3A", "RES3B", "RES3C", "RES3D", "RES3E", "RES3F",
     "RES4", "RES5", "RES6",
     "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM10",
     "IND1", "IND2", "IND3", "IND4", "IND5", "IND6",
     "AGR1", "GOV1", "GOV2", "EDU1", "EDU2", "REL1",
 )  # fmt: skip
-ST_DAMCAT_CODES: tuple[str, ...] = ("RES", "COM", "IND", "PUB", "AGR")
-FOUND_TYPE_CODES: tuple[str, ...] = ("S", "C", "B", "P", "F")
+DAMAGE_CATEGORY_CODES: tuple[str, ...] = ("RES", "COM", "IND", "PUB", "AGR")
+GENERAL_BUILDING_TYPE_CODES: tuple[str, ...] = ("W", "M", "C", "S", "MH")
+FOUNDATION_TYPE_CODES: tuple[str, ...] = ("S", "C", "B", "P", "F", "W", "I")
+VERTICAL_DATUM_CODES: tuple[str, ...] = ("NAVD88", "NGVD29", "UNKNOWN")
+VALUE_BASIS_CODES: tuple[str, ...] = (
+    "replacement", "depreciated", "market", "assessed", "unknown",
+)  # fmt: skip
 ENUM_FIELDS: Mapping[str, tuple[str, ...]] = {
-    "occtype": OCCTYPE_CODES,
-    "st_damcat": ST_DAMCAT_CODES,
-    "found_type": FOUND_TYPE_CODES,
+    "occupancy_type": OCCUPANCY_TYPE_CODES,
+    "damage_category": DAMAGE_CATEGORY_CODES,
+    "general_building_type": GENERAL_BUILDING_TYPE_CODES,
+    "foundation_type": FOUNDATION_TYPE_CODES,
+    "vertical_datum": VERTICAL_DATUM_CODES,
+    "value_basis": VALUE_BASIS_CODES,
 }
-# NSI qualifies RES1 with stories and basement, e.g. RES1-1SNB, RES1-2SWB.
-_OCCTYPE_QUALIFIED_RE = re.compile(r"^([A-Z0-9]+)-[A-Z0-9]+$")
+# Hazus occupancies qualified with stories and basement, e.g. RES1-1SNB.
+_OCCUPANCY_QUALIFIED_RE = re.compile(r"^([A-Z0-9]+)-[A-Z0-9]+$")
 
-# Target type of every mappable buildings column (ingest_nsi.BUILDINGS_CAST);
-# the computed columns building_id, source_ref, source_record_id, and
-# ingested_at cannot be mapped.
+# Target type of every mappable buildings column (ingest_nsi.BUILDINGS_CAST
+# without the derived longitude / latitude); the computed columns cannot be
+# mapped.
 MAPPABLE_FIELDS: Mapping[str, str] = {
-    "fd_id": "bigint", "bid": "string", "usastrucid": "string",
-    "ftprntid": "string", "ftprntsrc": "string", "source": "string",
-    "occtype": "string", "st_damcat": "string", "bldgtype": "string",
-    "num_story": "smallint", "sqft": "double", "ftprntsqft": "double",
-    "bldheight": "float", "med_yr_blt": "smallint", "found_type": "string",
-    "found_ht": "float", "val_struct": "double", "val_cont": "double",
-    "val_vehic": "double", "ornl_low": "double", "ornl_med": "double",
-    "ornl_hgh": "double", "resunits": "float", "novehprob": "float",
-    "vehperunit": "float", "pop2amu65": "float", "pop2amo65": "float",
-    "pop2pmu65": "float", "pop2pmo65": "float", "u65disable": "float",
-    "o65disable": "float", "students": "float", "firmzone": "string",
-    "zone_sub": "string", "static_bfe": "float", "ground_elv": "float",
-    "grnd_elv_m": "float", "pctlowclr": "float", "fullrep": "float",
-    "depindex": "float", "creprcnt": "float", "crerank": "float",
-    "cbfips": "string", "x": "double", "y": "double",
+    "occupancy_type": "string", "damage_category": "string",
+    "general_building_type": "string", "foundation_type": "string",
+    "number_stories": "float", "area": "double", "footprint_area": "double",
+    "building_height": "float", "year_built": "smallint",
+    "ground_elevation": "float", "first_floor_height": "float",
+    "vertical_datum": "string",
+    "building_cost": "double", "content_cost": "double",
+    "inventory_cost": "double", "vehicle_cost": "double",
+    "value_basis": "string", "value_year": "smallint",
+    "census_block": "string", "county_fips": "string", "state_fips": "string",
+    "street_address": "string", "city": "string", "zip_code": "string",
 }  # fmt: skip
 # buildings columns a load computes rather than maps.
 COMPUTED_FIELDS: tuple[str, ...] = (
-    "building_id", "source_ref", "source_record_id", "ingested_at",
+    "building_id", "source_ref", "source_record_id", "longitude", "latitude",
+    "ingested_at",
 )  # fmt: skip
+# Mappable columns derived from census_block when a spec does not map them:
+# column -> number of leading GEOID digits.
+DERIVED_FROM_CENSUS_BLOCK: Mapping[str, int] = {"state_fips": 2, "county_fips": 5}
+
+# Canonical unit of each measured column, and the source units a rule's
+# `unit:` may declare (factor converting one source unit to the canonical
+# unit).
+CANONICAL_UNITS: Mapping[str, str] = {
+    "area": "sqft",
+    "footprint_area": "sqft",
+    "building_height": "ft",
+    "ground_elevation": "ft",
+    "first_floor_height": "ft",
+}
+UNIT_FACTORS: Mapping[str, Mapping[str, float]] = {
+    "ft": {"ft": 1.0, "in": 1 / 12, "m": 1 / 0.3048, "cm": 1 / 30.48},
+    "sqft": {"sqft": 1.0, "m2": 1 / 0.09290304},
+}
 
 # Declared types of sidecar values (documentation; values are stored as text).
 SIDECAR_TYPES: tuple[str, ...] = (
@@ -169,24 +228,38 @@ class FieldRule:
     expr: str | None = None
     mapping: Mapping[str, Any] | None = None  # YAML `map`; keys are strings
     default: Any = None
+    unit: str | None = None  # source unit; converted to CANONICAL_UNITS[target]
 
     @property
     def input_columns(self) -> tuple[str, ...]:
         """Input columns the rule reads by name (not those inside `expr`)."""
         return (self.source,) if self.source else ()
 
+    @property
+    def unit_factor(self) -> float:
+        """Factor converting the source unit to the canonical unit (1 if none)."""
+        if self.unit is None:
+            return 1.0
+        return UNIT_FACTORS[CANONICAL_UNITS[self.target]][self.unit]
+
 
 @dataclass(frozen=True)
 class GeometrySpec:
-    """Where the structure geometry comes from."""
+    """Where the structure (primary) geometry comes from."""
 
-    kind: str  # point | polygon
+    kind: str  # point | polygon | surface_3d
     column: str | None = None
     lon: str | None = None
     lat: str | None = None
     # Input column whose value suffixes geometries.source_ref
-    # (`<source_ref>-<value>`, e.g. NSI-P); None means plain `<source_ref>`.
+    # (`<source_ref>:<value>`, e.g. NSI:P); None means plain `<source_ref>`.
     subcode: str | None = None
+    lod: int = 0  # 0 for points and footprints; 1-3 for surface_3d
+    z_unit: str = "m"
+
+    @property
+    def role(self) -> str:
+        return KIND_ROLES[self.kind]
 
     @property
     def input_columns(self) -> tuple[str, ...]:
@@ -195,10 +268,31 @@ class GeometrySpec:
 
 
 @dataclass(frozen=True)
+class GeometryLayerSpec:
+    """One `geometries:` entry: a further representation of the buildings."""
+
+    kind: str
+    role: str
+    lod: int
+    purpose: str = "display"
+    layer: str | None = None  # another layer of a gpkg / filegdb input
+    column: str | None = None  # None: the layer's own geometry column
+    key: str | None = None  # column holding the building's native id
+    crs: str | None = None  # None: input.crs
+    z_unit: str = "m"
+    on_unmatched: str = "error"
+
+    @property
+    def label(self) -> str:
+        """`<role>:lod<n>`: how the geometry is named in diffs."""
+        return f"{self.role}:lod{self.lod}"
+
+
+@dataclass(frozen=True)
 class InputSpec:
     format: str
     crs: str
-    geometry: GeometrySpec
+    geometry: GeometrySpec | None  # None for geometry-only specs
     layer: str | None = None
     options: Mapping[str, str] = field(default_factory=dict)  # Spark reader options
 
@@ -206,7 +300,6 @@ class InputSpec:
 @dataclass(frozen=True)
 class IdSpec:
     column: str
-    scheme: str = "hash"
 
 
 @dataclass(frozen=True)
@@ -227,18 +320,20 @@ class SourceSpec:
     source_kind: str
     description: str | None
     input: InputSpec
-    id: IdSpec
+    id: IdSpec | None  # None for geometry-only specs
     fields: tuple[FieldRule, ...]
     sidecar: tuple[SidecarRule, ...] = ()
+    geometries: tuple[GeometryLayerSpec, ...] = ()
+    attach_to: str | None = None  # geometry-only specs: the buildings' source
     # SHA-256 of `document`, the canonical JSON of the spec (§ module doc).
     sha256: str = ""
     document: str = ""
     path: Path | None = None
-    builtin: bool = False
 
     @property
-    def is_nsi(self) -> bool:
-        return self.source_ref == NSI_SOURCE_REF
+    def is_geometry_only(self) -> bool:
+        """True for specs that only attach geometries to another source."""
+        return self.attach_to is not None
 
     @property
     def rules(self) -> dict[str, FieldRule]:
@@ -263,18 +358,24 @@ class SourceSpec:
 
     @property
     def input_columns(self) -> set[str]:
-        """Input columns the spec reads by name (checked at load time)."""
+        """Columns of the primary input rows the spec reads by name (checked
+        at load time); `geometries:` entries without a `layer` read their
+        column from the same rows."""
+        if self.is_geometry_only:
+            return set()
         cols = {self.id.column, *self.input.geometry.input_columns}
         for rule in self.fields:
             cols.update(rule.input_columns)
         cols.update(rule.source for rule in self.sidecar)
+        cols.update(g.column for g in self.geometries if g.layer is None and g.column)
         return cols
 
     @property
     def geometry_source_refs(self) -> str:
         """Human-readable pattern of the geometries.source_ref values it writes."""
-        if self.input.geometry.subcode:
-            return f"{self.source_ref}-<{self.input.geometry.subcode}>"
+        g = self.input.geometry
+        if g is not None and g.subcode:
+            return f"{self.source_ref}{SUBCODE_SEPARATOR}<{g.subcode}>"
         return self.source_ref
 
 
@@ -284,12 +385,16 @@ class SourceSpec:
 
 _TOP_KEYS = {
     "source_ref", "source_name", "source_kind", "description", "input", "id",
-    "fields", "sidecar",
+    "fields", "sidecar", "geometries", "attach_to",
 }  # fmt: skip
 _INPUT_KEYS = {"format", "layer", "crs", "geometry", "options"}
-_GEOMETRY_KEYS = {"kind", "column", "lon", "lat", "subcode"}
-_ID_KEYS = {"column", "scheme"}
-_RULE_KEYS = {"from", "expr", "map", "default"}
+_GEOMETRY_KEYS = {"kind", "column", "lon", "lat", "subcode", "lod", "z_unit"}
+_LAYER_KEYS = {
+    "layer", "kind", "column", "role", "lod", "purpose", "key", "crs", "z_unit",
+    "on_unmatched",
+}  # fmt: skip
+_ID_KEYS = {"column"}
+_RULE_KEYS = {"from", "expr", "map", "default", "unit"}
 _SIDECAR_KEYS = {"fields"}
 _SIDECAR_RULE_KEYS = {"from", "type"}
 
@@ -333,8 +438,10 @@ def valid_code(target: str, code: Any) -> bool:
         return False
     if code in codes:
         return True
-    qualified = _OCCTYPE_QUALIFIED_RE.match(code)
-    return target == "occtype" and bool(qualified) and qualified.group(1) in codes
+    qualified = _OCCUPANCY_QUALIFIED_RE.match(code)
+    return (
+        target == "occupancy_type" and bool(qualified) and qualified.group(1) in codes
+    )
 
 
 def _is_number(value: Any) -> bool:
@@ -380,7 +487,7 @@ def _parse_rule(target: str, raw: Any, problems: list[str]) -> FieldRule | None:
         return None
     _unknown_keys(raw, _RULE_KEYS, where, problems)
     source, expr, mapping = raw.get("from"), raw.get("expr"), raw.get("map")
-    default = raw.get("default")
+    default, unit = raw.get("default"), raw.get("unit")
     if source is not None and _str(source) is None:
         problems.append(f"{where}: 'from' must be a column name")
     if expr is not None and _str(expr) is None:
@@ -395,51 +502,188 @@ def _parse_rule(target: str, raw: Any, problems: list[str]) -> FieldRule | None:
             mapping = None
     if source is None and expr is None and default is None:
         problems.append(f"{where}: needs 'from', 'expr', or 'default'")
+    if unit is not None:
+        canonical = CANONICAL_UNITS.get(target)
+        if canonical is None:
+            problems.append(
+                f"{where}: 'unit' only applies to the measured columns "
+                f"({', '.join(CANONICAL_UNITS)})"
+            )
+            unit = None
+        elif unit not in UNIT_FACTORS[canonical]:
+            problems.append(
+                f"{where}: unit {unit!r} is not one of "
+                f"{', '.join(UNIT_FACTORS[canonical])} (canonical: {canonical})"
+            )
+            unit = None
+        elif mapping is not None:
+            problems.append(f"{where}: 'unit' cannot be combined with 'map'")
+            unit = None
     if mapping is not None:
         mapping = {str(k): v for k, v in mapping.items()}
         for value in mapping.values():
             _check_value(target, value, "map value", problems)
     _check_value(target, default, "default", problems)
-    return FieldRule(target, source, expr, mapping, default)
+    return FieldRule(target, source, expr, mapping, default, unit)
+
+
+def _parse_lod(raw: Any, role: str, where: str, problems: list[str]) -> int:
+    allowed = ROLE_LODS[role]
+    if raw is None:
+        return allowed[0]
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw not in allowed:
+        problems.append(
+            f"{where}.lod: {raw!r} is not a level of detail of role {role!r} "
+            f"({', '.join(map(str, allowed))})"
+        )
+        return allowed[0]
+    return raw
+
+
+def _parse_z_unit(raw: Any, where: str, problems: list[str]) -> str:
+    if raw is None:
+        return "m"
+    if raw not in Z_UNITS:
+        problems.append(f"{where}.z_unit: {raw!r} is not one of {', '.join(Z_UNITS)}")
+        return "m"
+    return raw
 
 
 def _parse_geometry(raw: Any, fmt: Any, problems: list[str]) -> GeometrySpec | None:
+    where = "input.geometry"
     if not isinstance(raw, Mapping):
         problems.append(
-            "input.geometry: required mapping {kind, column} or {kind, lon, lat}"
+            f"{where}: required mapping {{kind, column}} or {{kind, lon, lat}}"
         )
         return None
-    _unknown_keys(raw, _GEOMETRY_KEYS, "input.geometry", problems)
+    _unknown_keys(raw, _GEOMETRY_KEYS, where, problems)
     kind = raw.get("kind")
     column, lon, lat = raw.get("column"), raw.get("lon"), raw.get("lat")
     subcode = raw.get("subcode")
     if kind not in GEOMETRY_KINDS:
         problems.append(
-            f"input.geometry.kind: {kind!r} is not one of {', '.join(GEOMETRY_KINDS)}"
+            f"{where}.kind: {kind!r} is not one of {', '.join(GEOMETRY_KINDS)}"
         )
     has_lonlat = lon is not None or lat is not None
     if column is not None and has_lonlat:
-        problems.append(
-            "input.geometry: give either 'column' or 'lon' + 'lat', not both"
-        )
+        problems.append(f"{where}: give either 'column' or 'lon' + 'lat', not both")
     elif column is None and not has_lonlat:
-        problems.append(
-            "input.geometry: 'column' (or 'lon' + 'lat' for points) is required"
-        )
+        if fmt not in CONTAINER_FORMATS:
+            problems.append(
+                f"{where}: 'column' (or 'lon' + 'lat' for points) is required"
+            )
     elif has_lonlat:
         if _str(lon) is None or _str(lat) is None:
-            problems.append("input.geometry: 'lon' and 'lat' must both be column names")
-        if kind == "polygon":
-            problems.append(
-                "input.geometry: polygons need a geometry 'column', not lon/lat"
-            )
-        if fmt in ("gpkg", "geoparquet"):
-            problems.append(f"input.geometry: {fmt} inputs need a geometry 'column'")
+            problems.append(f"{where}: 'lon' and 'lat' must both be column names")
+        if kind != "point":
+            problems.append(f"{where}: {kind} geometries need a geometry 'column'")
+        if fmt in ("geoparquet", *CONTAINER_FORMATS):
+            problems.append(f"{where}: {fmt} inputs need a geometry 'column'")
     elif _str(column) is None:
-        problems.append("input.geometry.column must be a column name")
+        problems.append(f"{where}.column must be a column name")
     if subcode is not None and _str(subcode) is None:
-        problems.append("input.geometry.subcode must be a column name")
-    return GeometrySpec(kind, column, lon, lat, subcode)
+        problems.append(f"{where}.subcode must be a column name")
+    lod = _parse_lod(raw.get("lod"), KIND_ROLES.get(kind, "point"), where, problems)
+    z_unit = _parse_z_unit(raw.get("z_unit"), where, problems)
+    return GeometrySpec(kind, column, lon, lat, subcode, lod, z_unit)
+
+
+def _parse_geometry_layers(
+    raw: Any,
+    fmt: Any,
+    primary: GeometrySpec | None,
+    geometry_only: bool,
+    problems: list[str],
+) -> tuple[GeometryLayerSpec, ...]:
+    """Parse the `geometries:` list (see the module docstring)."""
+    if not isinstance(raw, list) or not raw:
+        problems.append("geometries: must be a non-empty list of geometry entries")
+        return ()
+    taken: dict[tuple[str, str, int], str] = {}
+    if primary is not None and primary.kind != "point":
+        taken[(primary.role, "display", primary.lod)] = "input.geometry"
+    layers: list[GeometryLayerSpec] = []
+    for i, entry in enumerate(raw):
+        where = f"geometries[{i}]"
+        if not isinstance(entry, Mapping):
+            problems.append(f"{where}: expected a mapping {{kind, ...}}, got {entry!r}")
+            continue
+        _unknown_keys(entry, _LAYER_KEYS, where, problems)
+        kind = entry.get("kind")
+        if kind not in GEOMETRY_KINDS:
+            problems.append(
+                f"{where}.kind: {kind!r} is not one of {', '.join(GEOMETRY_KINDS)}"
+            )
+            continue
+        role = entry.get("role", KIND_ROLES[kind])
+        if role != KIND_ROLES[kind]:
+            problems.append(
+                f"{where}.role: {kind} geometries are stored as role "
+                f"{KIND_ROLES[kind]!r}, not {role!r}"
+            )
+            role = KIND_ROLES[kind]
+        lod = _parse_lod(entry.get("lod"), role, where, problems)
+        purpose = entry.get("purpose", "display")
+        if purpose not in GEOMETRY_PURPOSES or purpose == "computation":
+            problems.append(
+                f"{where}.purpose: {purpose!r} is not one of "
+                f"{', '.join(p for p in GEOMETRY_PURPOSES if p != 'computation')} "
+                "(the computation point comes from input.geometry)"
+            )
+            purpose = "display"
+        layer, column = entry.get("layer"), entry.get("column")
+        key, crs = entry.get("key"), entry.get("crs")
+        if layer is not None:
+            if fmt not in CONTAINER_FORMATS:
+                problems.append(f"{where}.layer: only applies to gpkg / filegdb inputs")
+            elif _str(layer) is None:
+                problems.append(f"{where}.layer must be a layer name")
+        elif fmt in CONTAINER_FORMATS and geometry_only:
+            problems.append(f"{where}.layer: required for {fmt} inputs")
+        if column is not None and _str(column) is None:
+            problems.append(f"{where}.column must be a column name")
+        elif column is None and fmt not in CONTAINER_FORMATS:
+            problems.append(f"{where}.column: required for {fmt} inputs")
+        elif column is None and layer is None and not geometry_only:
+            problems.append(
+                f"{where}.column: required for another geometry of the input rows"
+            )
+        needs_key = layer is not None or geometry_only
+        if needs_key and _str(key) is None:
+            problems.append(
+                f"{where}.key: required (the column holding the building's native id)"
+            )
+        elif not needs_key and key is not None:
+            problems.append(
+                f"{where}.key: only applies to other layers and geometry-only "
+                "specs (rows of the input are matched by id.column)"
+            )
+            key = None
+        if crs is not None and (not isinstance(crs, str) or not EPSG_RE.match(crs)):
+            problems.append(
+                f"{where}.crs: {crs!r} is not an EPSG string such as EPSG:4326"
+            )
+        z_unit = _parse_z_unit(entry.get("z_unit"), where, problems)
+        on_unmatched = entry.get("on_unmatched", "error")
+        if on_unmatched not in ON_UNMATCHED:
+            problems.append(
+                f"{where}.on_unmatched: {on_unmatched!r} is not one of "
+                f"{', '.join(ON_UNMATCHED)}"
+            )
+            on_unmatched = "error"
+        slot = (role, purpose, lod)
+        if slot in taken:
+            problems.append(
+                f"{where}: {taken[slot]} already writes the {role} lod {lod} "
+                f"{purpose} geometry of each building"
+            )
+        taken[slot] = where
+        layers.append(
+            GeometryLayerSpec(
+                kind, role, lod, purpose, layer, column, key, crs, z_unit, on_unmatched
+            )
+        )
+    return tuple(layers)
 
 
 def _parse_sidecar(
@@ -495,12 +739,32 @@ def _parse_sidecar(
     return tuple(rules)
 
 
-def parse_spec(
-    data: Any,
-    *,
-    path: Path | None = None,
-    builtin: bool = False,
-) -> SourceSpec:
+def _parse_fields(raw_fields: Any, problems: list[str]) -> tuple[FieldRule, ...]:
+    rules: list[FieldRule] = []
+    if not isinstance(raw_fields, Mapping) or not raw_fields:
+        problems.append("fields: required mapping of buildings column -> rule")
+        return ()
+    for target, raw in raw_fields.items():
+        if target not in MAPPABLE_FIELDS:
+            computed = ", ".join(COMPUTED_FIELDS)
+            problems.append(
+                f"fields.{target}: not a mappable buildings column ({computed} "
+                "are computed; see ADR-universal-building-schema for the "
+                "canonical columns, and use sidecar: for other source fields)"
+            )
+            continue
+        rule = _parse_rule(target, raw, problems)
+        if rule is not None:
+            rules.append(rule)
+    if "occupancy_type" not in raw_fields:
+        problems.append(
+            "fields.occupancy_type: required (map it or give a default; "
+            "ADR-nsi-minimal rule 5)"
+        )
+    return tuple(rules)
+
+
+def parse_spec(data: Any, *, path: Path | None = None) -> SourceSpec:
     """Validate a spec given as parsed YAML; raise `SpecError` listing every problem.
 
     The returned spec carries its canonical document and `sha256`.
@@ -517,14 +781,6 @@ def parse_spec(
             f"source_ref: {source_ref!r} must match {SOURCE_REF_RE.pattern} "
             "(upper-case letters, digits, '.', '_', '-')"
         )
-    elif not builtin and (
-        source_ref == NSI_SOURCE_REF or source_ref.startswith(f"{NSI_SOURCE_REF}-")
-    ):
-        # NSI geometries are tagged NSI-<subcode>, so the prefix is NSI's too.
-        problems.append(
-            f"source_ref: {NSI_SOURCE_REF!r} and {NSI_SOURCE_REF + '-*'!r} are "
-            "reserved for the built-in NSI spec"
-        )
     source_name = _str(data.get("source_name"))
     if source_name is None:
         problems.append("source_name: required")
@@ -537,8 +793,25 @@ def parse_spec(
     if description is not None and not isinstance(description, str):
         problems.append("description: must be text")
 
+    attach_to = data.get("attach_to")
+    geometry_only = attach_to is not None
+    if geometry_only:
+        if not isinstance(attach_to, str) or not SOURCE_REF_RE.match(attach_to):
+            problems.append(f"attach_to: {attach_to!r} is not a source_ref")
+        elif attach_to == source_ref:
+            problems.append("attach_to: must name another source than source_ref")
+        for key in ("id", "fields", "sidecar"):
+            if data.get(key) is not None:
+                problems.append(
+                    f"{key}: geometry-only specs (attach_to) map no buildings; "
+                    f"remove {key!r}"
+                )
+        if data.get("geometries") is None:
+            problems.append("geometries: required for geometry-only specs (attach_to)")
+
     raw_input = data.get("input")
     input_spec = None
+    fmt = None
     if not isinstance(raw_input, Mapping):
         problems.append("input: required mapping {format, crs, geometry}")
     else:
@@ -553,65 +826,59 @@ def parse_spec(
             problems.append(
                 f"input.crs: {crs!r} is not an EPSG string such as EPSG:4326"
             )
-        if fmt == "gpkg" and _str(layer) is None:
-            problems.append("input.layer: required for gpkg inputs")
-        if layer is not None and fmt != "gpkg":
-            problems.append("input.layer: only applies to gpkg inputs")
+        if layer is not None and fmt not in CONTAINER_FORMATS:
+            problems.append("input.layer: only applies to gpkg / filegdb inputs")
+        elif geometry_only and layer is not None:
+            problems.append(
+                "input.layer: geometry-only specs name a layer per geometries entry"
+            )
+        elif fmt in CONTAINER_FORMATS and not geometry_only and _str(layer) is None:
+            problems.append(f"input.layer: required for {fmt} inputs")
         if not isinstance(options, Mapping):
             problems.append("input.options: must be a mapping of Spark reader options")
             options = {}
-        geometry = _parse_geometry(raw_input.get("geometry"), fmt, problems)
-        if geometry is not None:
+        geometry = None
+        if geometry_only:
+            if raw_input.get("geometry") is not None:
+                problems.append(
+                    "input.geometry: geometry-only specs (attach_to) take their "
+                    "geometries from the geometries list"
+                )
+        else:
+            geometry = _parse_geometry(raw_input.get("geometry"), fmt, problems)
+        if geometry is not None or geometry_only:
             input_spec = InputSpec(
                 fmt, crs, geometry, layer, {str(k): str(v) for k, v in options.items()}
             )
 
-    raw_id = data.get("id")
     id_spec = None
-    if not isinstance(raw_id, Mapping) or _str(raw_id.get("column")) is None:
-        problems.append("id: required mapping {column: <native id column>}")
-    else:
-        _unknown_keys(raw_id, _ID_KEYS, "id", problems)
-        scheme = raw_id.get("scheme", "hash")
-        if scheme not in ID_SCHEMES:
-            problems.append(
-                f"id.scheme: {scheme!r} is not one of {', '.join(ID_SCHEMES)}"
-            )
-        elif scheme == "native" and not builtin:
-            problems.append(
-                "id.scheme: only the built-in NSI spec may use 'native' ids"
-            )
-        id_spec = IdSpec(raw_id["column"], scheme)
-
-    raw_fields = data.get("fields")
-    rules: list[FieldRule] = []
-    if not isinstance(raw_fields, Mapping) or not raw_fields:
-        problems.append("fields: required mapping of buildings column -> rule")
-    else:
-        for target, raw in raw_fields.items():
-            if target not in MAPPABLE_FIELDS:
-                problems.append(
-                    f"fields.{target}: not a mappable buildings column "
-                    "(building_id, source_ref, source_record_id, and ingested_at "
-                    "are computed)"
-                )
-                continue
-            rule = _parse_rule(target, raw, problems)
-            if rule is not None:
-                rules.append(rule)
-        targets = {r.target for r in rules}
-        if "occtype" not in raw_fields:
-            problems.append(
-                "fields.occtype: required (map it or give a default; "
-                "ADR-nsi-minimal rule 5)"
-            )
-        if ("x" in targets) != ("y" in targets):
-            problems.append("fields: map both x and y (WGS84 lon / lat) or neither")
-
+    rules: tuple[FieldRule, ...] = ()
     sidecar: tuple[SidecarRule, ...] = ()
-    if data.get("sidecar") is not None:
-        mapped = set(raw_fields) if isinstance(raw_fields, Mapping) else set()
-        sidecar = _parse_sidecar(data["sidecar"], set(map(str, mapped)), problems)
+    if not geometry_only:
+        raw_id = data.get("id")
+        if not isinstance(raw_id, Mapping) or _str(raw_id.get("column")) is None:
+            problems.append("id: required mapping {column: <native id column>}")
+        else:
+            if "scheme" in raw_id:
+                problems.append(
+                    "id.scheme: removed in data model 1.0; every source gets "
+                    "building_id = hash(source_ref, native id) "
+                    "(ADR-universal-building-schema)"
+                )
+            _unknown_keys(raw_id, _ID_KEYS | {"scheme"}, "id", problems)
+            id_spec = IdSpec(raw_id["column"])
+        raw_fields = data.get("fields")
+        rules = _parse_fields(raw_fields, problems)
+        if data.get("sidecar") is not None:
+            mapped = set(raw_fields) if isinstance(raw_fields, Mapping) else set()
+            sidecar = _parse_sidecar(data["sidecar"], set(map(str, mapped)), problems)
+
+    layers: tuple[GeometryLayerSpec, ...] = ()
+    if data.get("geometries") is not None:
+        primary = input_spec.geometry if input_spec is not None else None
+        layers = _parse_geometry_layers(
+            data["geometries"], fmt, primary, geometry_only, problems
+        )
 
     if problems:
         raise SpecError(problems, where)
@@ -623,16 +890,17 @@ def parse_spec(
         description=description,
         input=input_spec,
         id=id_spec,
-        fields=tuple(rules),
+        fields=rules,
         sidecar=sidecar,
+        geometries=layers,
+        attach_to=attach_to,
         sha256=spec_sha256(document),
         document=document,
         path=path,
-        builtin=builtin,
     )
 
 
-def load_spec(path: str | Path, *, builtin: bool = False) -> SourceSpec:
+def load_spec(path: str | Path) -> SourceSpec:
     """Read and validate a YAML spec file (`sha256` is its canonical hash)."""
     path = Path(path)
     raw = path.read_bytes()
@@ -640,10 +908,4 @@ def load_spec(path: str | Path, *, builtin: bool = False) -> SourceSpec:
         data = yaml.safe_load(raw)
     except yaml.YAMLError as err:
         raise SpecError([f"not valid YAML: {err}"], f"source spec {path}") from err
-    return parse_spec(data, path=path, builtin=builtin)
-
-
-@cache
-def nsi_spec() -> SourceSpec:
-    """The built-in NSI spec (`tools/sources/nsi.yaml`)."""
-    return load_spec(NSI_SPEC_PATH, builtin=True)
+    return parse_spec(data, path=path)

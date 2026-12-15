@@ -1,0 +1,71 @@
+# Source spec: the National Structure Inventory, 2022 public release
+# (USACE; the layout of test/data/nsi.parquet). NSI is a source like any
+# other (ADR-universal-building-schema): this user-maintained spec maps its
+# fields onto the universal building schema. Another NSI release (e.g. the
+# FEMA-enhanced one, with OCCTYPE / Hazus_Building_Values) gets its own spec
+# with the same source_ref, so building_ids (hashes of fd_id) stay stable
+# and diffs between releases show real changes.
+#
+# NSI-only fields with no canonical column (population, FIRM context, ORNL
+# value estimates, NSI indices, cross-reference ids) are kept in the
+# sidecar; the nsi-2022 export profile rebuilds the NSI layout from both.
+# x / y are not mapped: longitude / latitude are derived from `shape`.
+source_ref: NSI
+source_name: National Structure Inventory (2022 public release)
+source_kind: national_inventory
+description: >
+  USACE National Structure Inventory point inventory: one point per
+  structure with occupancy, valuation (depreciated), foundation,
+  population, and FIRM attributes.
+input:
+  format: parquet
+  crs: EPSG:3857
+  geometry: {kind: point, column: shape, subcode: source}
+id: {column: fd_id}
+fields:
+  occupancy_type: occtype
+  damage_category: st_damcat
+  general_building_type: {from: bldgtype, map: {W: W, M: M, C: C, S: S, H: MH}}
+  foundation_type: found_type
+  number_stories: num_story
+  area: sqft
+  footprint_area: ftprntsqft
+  building_height: {from: bldheight, unit: m}  # NSI publishes meters
+  year_built: med_yr_blt
+  ground_elevation: ground_elv
+  first_floor_height: found_ht
+  vertical_datum: {default: NAVD88}
+  building_cost: val_struct
+  content_cost: val_cont
+  vehicle_cost: val_vehic
+  value_basis: {default: depreciated}
+  census_block: cbfips
+sidecar:
+  fields:
+    bid: bid
+    usastrucid: usastrucid
+    ftprntid: ftprntid
+    ftprntsrc: ftprntsrc
+    source: source
+    ornl_low: {from: ornl_low, type: double}
+    ornl_med: {from: ornl_med, type: double}
+    ornl_hgh: {from: ornl_hgh, type: double}
+    resunits: {from: resunits, type: bigint}
+    novehprob: {from: novehprob, type: double}
+    vehperunit: {from: vehperunit, type: double}
+    pop2amu65: {from: pop2amu65, type: bigint}
+    pop2amo65: {from: pop2amo65, type: bigint}
+    pop2pmu65: {from: pop2pmu65, type: bigint}
+    pop2pmo65: {from: pop2pmo65, type: bigint}
+    u65disable: {from: u65disable, type: double}
+    o65disable: {from: o65disable, type: double}
+    students: {from: students, type: bigint}
+    firmzone: firmzone
+    zone_sub: zone_sub
+    static_bfe: {from: static_bfe, type: double}
+    grnd_elv_m: {from: grnd_elv_m, type: double}
+    pctlowclr: {from: pctlowclr, type: double}
+    fullrep: {from: fullrep, type: double}
+    depindex: {from: depindex, type: double}
+    creprcnt: {from: creprcnt, type: double}
+    crerank: {from: crerank, type: double}

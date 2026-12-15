@@ -1,48 +1,25 @@
-"""Ingest a National Structure Inventory (NSI) parquet into the NSI-minimal
-RQM schema (Apache Iceberg v3 tables accessed via Apache Sedona on Spark 4.1).
+"""Shared Spark / Iceberg / schema infrastructure for the RQM tables (Apache
+Iceberg v3 tables accessed via Apache Sedona on Spark 4.1).
 
-Usage
------
-    python tools/ingest_nsi.py \
-        --parquet test/data/nsi.parquet \
-        --warehouse test/warehouse \
-        --version nsi-sample-v1 --editor jdoe --reason "initial load"
+Despite its historical name, this module no longer loads NSI specially:
+since data model 1.0 (ADR-universal-building-schema) every inventory, the
+National Structure Inventory included, is loaded through a user-provided
+YAML spec by `tools/ingest_source.py`. This module holds what every loader,
+reader, and CLI shares:
 
-Session, catalog, and table-layout options (`--master`, `--catalog-type`,
-`--catalog-prop`, `--namespace`, `--conf`, `--partition`, `--write-order`)
-are described in `--help`; the defaults run Spark locally against a JDBC
-Iceberg catalog kept in `<warehouse>/catalog.db` (SQLite).
-
-The script:
-
-1. Starts a PySpark session with Sedona and Iceberg extensions
-   (`SparkSettings` / `build_spark`).
-2. Registers an Iceberg catalog at `--warehouse` (JDBC on SQLite by default;
-   `--catalog-type hadoop` and REST/Glue catalogs also work).
-3. Applies the DDL in `tools/schema.sql` (idempotent CREATE NAMESPACE / CREATE
-   TABLE IF NOT EXISTS; tables live in the `inventory` namespace) with the
-   partition spec and write order from `TableLayout`, and migrates existing
-   tables by adding missing columns (`migrate_table`).
-4. Reads the NSI parquet through the built-in source spec
-   `tools/sources/nsi.yaml` (the generic engine in `tools/ingest_source.py`),
-   sets the stable `building_id` to the NSI `fd_id`, registers the `NSI`
-   source, and MERGEs it into `rqm.inventory.buildings` as a full replacement
-   of the NSI rows: new structures are inserted, changed ones updated (fresh
-   `ingested_at`), unchanged ones left alone, and missing ones deleted from
-   the branch head. Rows of other sources (ADR-multi-source) are untouched.
-5. Derives `rqm.inventory.geometries` rows from the same source the same way:
-   one row per structure with `role='point'`, `purpose='computation'`,
-   `is_selected_for_export=true`, `geom` stored as a native Iceberg v3
-   GEOMETRY (EPSG:3857), and a stable `geometry_id` hashed from the row's
-   natural key (`geometry_id_expr`).
-6. With `--version`, commits the result as a named inventory version
-   (Iceberg tags + `inventory_versions` registry row; see
-   `tools/versioning.py` and docs/decisions/ADR-versioning.md). `--branch`
-   loads into a project branch instead of main.
-
-Logical invariants (ADR-nsi-minimal validation rules 1-7) are enforced by
-inspection of the input + a post-write sanity check; the full assertion
-suite lives in `test/test_nsi_ingest.py`.
+- `SparkSettings` / `build_spark`: a PySpark session with Sedona and Iceberg
+  extensions and an Iceberg catalog (JDBC on SQLite in `<warehouse>/catalog.db`
+  by default; Hadoop, REST, and Glue catalogs also work);
+- `apply_schema`: the idempotent DDL in `tools/schema.sql` (tables live in
+  the `inventory` namespace) with the partition spec and write order from
+  `TableLayout`, column migration for 1.x tables (`migrate_table`), and a
+  guard refusing warehouses created before data model 1.0;
+- the canonical `buildings` columns (`BUILDINGS_COLUMNS`, `BUILDINGS_CAST`),
+  the stable id hashes (`source_building_id_expr`, `geometry_id_expr`), and
+  the geometry bridges between Spark's native GEOMETRY and Sedona
+  (`native_geom_sql`, `sedona_geom_sql`);
+- branch / ref helpers and the session options shared by the CLIs
+  (`add_session_arguments`, `settings_from_args`).
 """
 
 from __future__ import annotations
@@ -58,7 +35,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 
@@ -66,157 +42,70 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 SCHEMA_SQL = HERE / "schema.sql"
 
-# Order matches tools/schema.sql rqm.buildings.
+# Order matches tools/schema.sql rqm.inventory.buildings.
 BUILDINGS_COLUMNS: list[str] = [
     "building_id",
     "source_ref",
     "source_record_id",
-    "fd_id",
-    "bid",
-    "usastrucid",
-    "ftprntid",
-    "ftprntsrc",
-    "source",
-    "occtype",
-    "st_damcat",
-    "bldgtype",
-    "num_story",
-    "sqft",
-    "ftprntsqft",
-    "bldheight",
-    "med_yr_blt",
-    "found_type",
-    "found_ht",
-    "val_struct",
-    "val_cont",
-    "val_vehic",
-    "ornl_low",
-    "ornl_med",
-    "ornl_hgh",
-    "resunits",
-    "novehprob",
-    "vehperunit",
-    "pop2amu65",
-    "pop2amo65",
-    "pop2pmu65",
-    "pop2pmo65",
-    "u65disable",
-    "o65disable",
-    "students",
-    "firmzone",
-    "zone_sub",
-    "static_bfe",
-    "ground_elv",
-    "grnd_elv_m",
-    "pctlowclr",
-    "fullrep",
-    "depindex",
-    "creprcnt",
-    "crerank",
-    "cbfips",
-    "x",
-    "y",
+    "occupancy_type",
+    "damage_category",
+    "general_building_type",
+    "foundation_type",
+    "number_stories",
+    "area",
+    "footprint_area",
+    "building_height",
+    "year_built",
+    "ground_elevation",
+    "first_floor_height",
+    "vertical_datum",
+    "building_cost",
+    "content_cost",
+    "inventory_cost",
+    "vehicle_cost",
+    "value_basis",
+    "value_year",
+    "census_block",
+    "county_fips",
+    "state_fips",
+    "street_address",
+    "city",
+    "zip_code",
+    "longitude",
+    "latitude",
     "ingested_at",
 ]
 
-# All NSI parquet columns the schema maps (every column except `shape`).
-NSI_SCALAR_FIELDS: list[str] = [
-    "fd_id",
-    "bid",
-    "usastrucid",
-    "ftprntid",
-    "ftprntsrc",
-    "source",
-    "occtype",
-    "st_damcat",
-    "bldgtype",
-    "num_story",
-    "sqft",
-    "ftprntsqft",
-    "bldheight",
-    "med_yr_blt",
-    "found_type",
-    "found_ht",
-    "val_struct",
-    "val_cont",
-    "val_vehic",
-    "ornl_low",
-    "ornl_med",
-    "ornl_hgh",
-    "resunits",
-    "novehprob",
-    "vehperunit",
-    "pop2amu65",
-    "pop2amo65",
-    "pop2pmu65",
-    "pop2pmo65",
-    "u65disable",
-    "o65disable",
-    "students",
-    "firmzone",
-    "zone_sub",
-    "static_bfe",
-    "ground_elv",
-    "grnd_elv_m",
-    "pctlowclr",
-    "fullrep",
-    "depindex",
-    "creprcnt",
-    "crerank",
-    "cbfips",
-    "x",
-    "y",
-]
-
-# Target types of the mappable `buildings` columns (the NSI field set shared
-# by every source); every mapped value is cast to these so Iceberg DDL
-# matches exactly.
+# Target types of the canonical attribute columns (every buildings column
+# except the identity columns and `ingested_at`); every mapped or derived
+# value is cast to these so the Iceberg DDL matches exactly.
 BUILDINGS_CAST: dict[str, str] = {
-    "fd_id": "bigint",
-    "bid": "string",
-    "usastrucid": "string",
-    "ftprntid": "string",
-    "ftprntsrc": "string",
-    "source": "string",
-    "occtype": "string",
-    "st_damcat": "string",
-    "bldgtype": "string",
-    "num_story": "smallint",
-    "sqft": "double",
-    "ftprntsqft": "double",
-    "bldheight": "float",
-    "med_yr_blt": "smallint",
-    "found_type": "string",
-    "found_ht": "float",
-    "val_struct": "double",
-    "val_cont": "double",
-    "val_vehic": "double",
-    "ornl_low": "double",
-    "ornl_med": "double",
-    "ornl_hgh": "double",
-    "resunits": "float",
-    "novehprob": "float",
-    "vehperunit": "float",
-    "pop2amu65": "float",
-    "pop2amo65": "float",
-    "pop2pmu65": "float",
-    "pop2pmo65": "float",
-    "u65disable": "float",
-    "o65disable": "float",
-    "students": "float",
-    "firmzone": "string",
-    "zone_sub": "string",
-    "static_bfe": "float",
-    "ground_elv": "float",
-    "grnd_elv_m": "float",
-    "pctlowclr": "float",
-    "fullrep": "float",
-    "depindex": "float",
-    "creprcnt": "float",
-    "crerank": "float",
-    "cbfips": "string",
-    "x": "double",
-    "y": "double",
+    "occupancy_type": "string",
+    "damage_category": "string",
+    "general_building_type": "string",
+    "foundation_type": "string",
+    "number_stories": "float",
+    "area": "double",
+    "footprint_area": "double",
+    "building_height": "float",
+    "year_built": "smallint",
+    "ground_elevation": "float",
+    "first_floor_height": "float",
+    "vertical_datum": "string",
+    "building_cost": "double",
+    "content_cost": "double",
+    "inventory_cost": "double",
+    "vehicle_cost": "double",
+    "value_basis": "string",
+    "value_year": "smallint",
+    "census_block": "string",
+    "county_fips": "string",
+    "state_fips": "string",
+    "street_address": "string",
+    "city": "string",
+    "zip_code": "string",
+    "longitude": "double",
+    "latitude": "double",
 }
 
 
@@ -301,7 +190,7 @@ class SparkSettings:
     catalog_type: str | None = "jdbc"
     catalog_properties: Mapping[str, str] = field(default_factory=dict)
     master: str | None = "local[*]"
-    app_name: str = "rqm-nsi-ingest"
+    app_name: str = "rqm"
     packages: tuple[str, ...] = SPARK_PACKAGES
     conf: Mapping[str, str] = field(default_factory=dict)
 
@@ -550,13 +439,14 @@ def sedona_geom_sql(geom_expr: str = "geom") -> str:
 
 
 # Natural key of a `geometries` row: one row per (source, building,
-# representation, alternate). `is_selected_for_export` and `ingested_at` are
+# representation, level of detail, alternate). `is_selected_for_export` and `ingested_at` are
 # excluded so a selection migration or a re-ingest keeps the id.
 GEOMETRY_KEY_COLUMNS: tuple[str, ...] = (
     "source_ref",
     "building_id",
     "role",
     "purpose",
+    "lod",
     "alt_group_key",
 )
 
@@ -608,63 +498,33 @@ def assert_no_geometry_id_collisions(
         )
 
 
-# `source_ref` of the National Structure Inventory. NSI rows keep
-# `building_id = fd_id`; every other source gets hashed ids
-# (`source_building_id_expr`).
-NSI_SOURCE_REF = "NSI"
-
-# Columns added to `buildings` by the multi-source migration. Rows written
-# before it read back NULL (Iceberg cannot add a required column and Spark
-# 4.1 has no column defaults) and tags taken before it lack the columns, so
-# readers fill them in with these SQL expressions (`conform_buildings`).
-# `{p}` is the table alias prefix (`"t."` or `""`).
-CONFORMED_BUILDING_COLUMNS: dict[str, str] = {
-    "source_ref": f"coalesce({{p}}source_ref, '{NSI_SOURCE_REF}')",
-    "source_record_id": "coalesce({p}source_record_id, CAST({p}fd_id AS STRING))",
-}
-_CONFORMED_MISSING: dict[str, str] = {
-    "source_ref": f"'{NSI_SOURCE_REF}'",
-    "source_record_id": "CAST({p}fd_id AS STRING)",
-}
-
-
 def conformed_sql(column: str, alias: str | None = None, present: bool = True) -> str:
-    """SQL reading `column` of a `buildings` row, with migrated NULLs filled in.
-
-    `alias` qualifies the column (`t` -> `t.source_ref`); `present=False`
-    gives the value for a table version that predates the column.
-    """
+    """SQL reading `column` of a `buildings` row; NULL for a table version
+    that predates the column (`present=False`). `alias` qualifies it."""
     p = f"{alias}." if alias else ""
-    if column in CONFORMED_BUILDING_COLUMNS:
-        template = (CONFORMED_BUILDING_COLUMNS if present else _CONFORMED_MISSING)[
-            column
-        ]
-        return template.format(p=p)
     return f"{p}{column}" if present else "NULL"
 
 
 def conform_buildings(df: DataFrame) -> DataFrame:
-    """`buildings` rows in the current column order, with migrated columns filled.
+    """`buildings` rows in the current column order.
 
-    Rows and tags written before the multi-source migration have NULL (or no)
-    `source_ref` / `source_record_id`; they are NSI rows, so they read as
-    `NSI` / the `fd_id` string, and diffs across the migration show no
-    spurious changes.
+    Iceberg reads a snapshot with the schema it was written with, so a 1.x
+    snapshot taken before a later column was added lacks it; such columns
+    read as NULL of their declared type.
     """
     present = set(df.columns)
-    exprs = []
-    for column in BUILDINGS_COLUMNS:
-        sql = conformed_sql(column, present=column in present)
-        if sql == column:
-            exprs.append(F.col(column))
-            continue
-        dtype = BUILDINGS_CAST.get(column, "string")
-        exprs.append(F.expr(sql).cast(dtype).alias(column))
-    return df.select(*exprs)
+    return df.select(
+        *[
+            F.col(c)
+            if c in present
+            else F.lit(None).cast(BUILDINGS_CAST.get(c, "string")).alias(c)
+            for c in BUILDINGS_COLUMNS
+        ]
+    )
 
 
 def source_building_id_sql(source_ref_sql: str, source_record_id_sql: str) -> str:
-    """SQL for the `building_id` of a non-NSI row (see `source_building_id_expr`)."""
+    """SQL for the `building_id` of a row (see `source_building_id_expr`)."""
     return (
         f"(xxhash64({source_ref_sql}, {source_record_id_sql}) "
         "| shiftleft(CAST(1 AS BIGINT), 63))"
@@ -672,13 +532,13 @@ def source_building_id_sql(source_ref_sql: str, source_record_id_sql: str) -> st
 
 
 def source_building_id_expr(source_ref: Column, source_record_id: Column) -> Column:
-    """`building_id` of a non-NSI row: xxhash64(source_ref, source_record_id)
-    with the sign bit set.
+    """`building_id` of every row: xxhash64(source_ref, source_record_id)
+    with the sign bit set (always negative).
 
-    The id is always negative, so it never collides with NSI's positive
-    `fd_id`s, and it depends only on the source lineage and the source's
-    native id, so it is stable across reloads and releases. Changing it
-    re-keys every non-NSI building.
+    It depends only on the source lineage and the source's native id, so it
+    is stable across reloads and releases of the source (and across spec
+    changes, e.g. a new NSI release with renamed columns). Changing it
+    re-keys every building.
     """
     sign_bit = F.shiftleft(F.lit(1).cast("bigint"), 63)
     return F.xxhash64(source_ref, source_record_id).bitwiseOR(sign_bit)
@@ -687,7 +547,7 @@ def source_building_id_expr(source_ref: Column, source_record_id: Column) -> Col
 def assert_no_building_id_collisions(
     new_rows: DataFrame, existing_rows: DataFrame
 ) -> None:
-    """Raise if one hashed `building_id` maps to more than one
+    """Raise if one `building_id` maps to more than one
     (source_ref, source_record_id) pair. Mirrors
     `assert_no_geometry_id_collisions`.
     """
@@ -713,7 +573,7 @@ def assert_no_building_id_collisions(
 class TableLayout:
     """Physical layout applied when `apply_schema` creates a table.
 
-    `partition_by` holds Iceberg partition transforms (`truncate(2, cbfips)`,
+    `partition_by` holds Iceberg partition transforms (`state_fips`,
     `bucket(16, building_id)`, `days(ingested_at)`, ...); `write_order` holds
     the columns of the table's `WRITE ORDERED BY` sort order.
     """
@@ -723,12 +583,13 @@ class TableLayout:
 
 
 DEFAULT_LAYOUTS: Mapping[str, TableLayout] = {
-    # State partitions (first two cbfips digits; ~56 nationally), so filters
-    # on cbfips prune whole states. Ordering by the hierarchical block GEOID
-    # keeps nearby structures in the same files, which lets x/y min/max file
-    # statistics skip files for bounding-box queries.
+    # State partitions (~56 nationally), so filters on state_fips (or a
+    # census_block / county_fips prefix plus state_fips) prune whole states.
+    # Ordering by the hierarchical block GEOID keeps nearby structures in the
+    # same files, which lets longitude / latitude min/max file statistics
+    # skip files for bounding-box queries.
     "buildings": TableLayout(
-        partition_by=("truncate(2, cbfips)",), write_order=("cbfips",)
+        partition_by=("state_fips",), write_order=("census_block",)
     ),
     "geometries": TableLayout(),
     # Scoped loads replace one source's rows, so each source keeps its own
@@ -927,6 +788,34 @@ def layout_sql(create_statement: str, layout: TableLayout) -> list[str]:
     return statements
 
 
+# Data model version written to the `rqm.schema-version` property of the
+# versioned core tables (schema.sql). Warehouses without it predate 1.0.
+SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION_PROPERTY = "rqm.schema-version"
+
+
+class SchemaVersionError(RuntimeError):
+    """The warehouse was created by an incompatible data model version."""
+
+
+def assert_schema_version(spark: SparkSession, buildings_fq: str) -> None:
+    """Raise `SchemaVersionError` unless `buildings` is absent or a 1.x table."""
+    if not spark.catalog.tableExists(buildings_fq):
+        return
+    props = {
+        r["key"]: r["value"]
+        for r in spark.sql(f"SHOW TBLPROPERTIES {buildings_fq}").collect()
+    }
+    found = props.get(SCHEMA_VERSION_PROPERTY)
+    if found is None or found.split(".")[0] != SCHEMA_VERSION.split(".")[0]:
+        raise SchemaVersionError(
+            f"{buildings_fq} was created by RQM data model "
+            f"{found or 'before 1.0 (NSI field set)'}, not {SCHEMA_VERSION}; "
+            "data model 1.0 is a clean break (ADR-universal-building-schema): "
+            "recreate the warehouse and reload every source through its spec"
+        )
+
+
 def apply_schema(
     spark: SparkSession,
     catalog: str,
@@ -942,16 +831,16 @@ def apply_schema(
     table is an explicit Iceberg partition evolution (`ALTER TABLE ... ADD /
     DROP PARTITION FIELD`, `WRITE ORDERED BY`).
 
-    Existing tables are migrated idempotently: columns the DDL declares but
-    the table lacks are added (`migrate_table`). When `buildings` gains
-    `source_ref`, its existing rows are NSI rows, so the built-in NSI source
-    is registered in `sources` for them to resolve. The versioned sidecar
+    A warehouse whose `buildings` table predates data model 1.0 (no
+    `rqm.schema-version` table property) is refused with
+    `SchemaVersionError` before anything is written: 1.0 is a clean break
+    (ADR-universal-building-schema), so such warehouses are recreated.
+    Existing 1.x tables are migrated idempotently: columns the DDL declares
+    but the table lacks are added (`migrate_table`). The versioned sidecar
     tables (`source_attributes`, `building_lineage`) are then given an empty
     root snapshot, every branch `buildings` has, and a tag for every
-    registered version; when `building_lineage` is created in a populated
-    warehouse, the lineage of NSI buildings is backfilled
-    (`versioning.prepare_sidecar_tables`). Returns the added columns per
-    migrated table.
+    registered version (`versioning.prepare_sidecar_tables`). Returns the
+    added columns per migrated table.
 
     Spark SQL accepts one statement per `spark.sql(...)` call, so the script
     is split with `split_sql_statements`.
@@ -966,8 +855,9 @@ def apply_schema(
     if unknown:
         raise ValueError(f"layouts given for tables not in schema.sql: {unknown}")
 
+    assert_schema_version(spark, f"{catalog}.{namespace}.buildings")
+
     migrated: dict[str, list[str]] = {}
-    created: set[str] = set()
     for statement in statements:
         table = created_table(statement)
         if table is None:
@@ -976,19 +866,12 @@ def apply_schema(
             layout = layouts.get(table.split(".")[-1], TableLayout())
             for sql in layout_sql(statement, layout):
                 spark.sql(sql)
-            created.add(table.split(".")[-1])
         elif added := migrate_table(spark, statement):
             migrated[table.split(".")[-1]] = added
 
-    if "source_ref" in migrated.get("buildings", []):
-        from ingest_source import register_source
-        from sources import nsi_spec
-
-        register_source(spark, nsi_spec(), catalog, namespace)
-
     from versioning import prepare_sidecar_tables
 
-    prepare_sidecar_tables(spark, catalog, namespace, created=created)
+    prepare_sidecar_tables(spark, catalog, namespace)
     return migrated
 
 
@@ -1034,11 +917,6 @@ def require_branch(
         )
 
 
-# Geometries derived by the NSI load carry this source_ref prefix
-# (`NSI-<source>`, e.g. NSI-P); a reload only deletes stale geometries in its
-# own source's scope, so footprints from other sources survive.
-NSI_SOURCE_PREFIX = f"{NSI_SOURCE_REF}-"
-
 # Columns that decide whether a re-loaded building changed. `ingested_at`
 # records when a row was last written, so it is not compared.
 BUILDING_COMPARE_COLUMNS: list[str] = [
@@ -1056,84 +934,6 @@ def assert_unique_key(df: DataFrame, key: str, what: str) -> None:
     dupes = df.groupBy(key).count().filter(F.col("count") > 1).limit(5).collect()
     if dupes:
         raise ValueError(f"{what}: duplicate {key} values {[r[key] for r in dupes]}")
-
-
-def load_buildings(
-    spark: SparkSession,
-    parquet_path: Path,
-    catalog: str,
-    namespace: str = NAMESPACE,
-    branch: str | None = None,
-    version: str | None = None,
-) -> int:
-    """Upsert an NSI parquet into `buildings` as a full replacement of NSI.
-
-    The parquet is the complete NSI inventory for `branch` (default main):
-    rows match on `building_id` (= NSI `fd_id`); new ids are inserted, rows
-    whose values changed are updated with a fresh `ingested_at`, unchanged
-    rows are left alone, and NSI buildings missing from the parquet are
-    deleted from the branch head. Buildings of other sources are never
-    touched. Tagged versions keep the deleted rows. Also registers the NSI
-    source and spec (`sources`, `source_specs`) and writes the NSI rows of
-    `source_attributes` and `building_lineage`; `version` is the version the
-    load will be committed as (recorded in the lineage of the buildings it
-    changed; else filled in by the next `commit_version`).
-
-    Delegates to the generic engine (`ingest_source`) with the built-in spec
-    `tools/sources/nsi.yaml`. Returns the NSI row count at the branch head.
-    """
-    from ingest_source import (
-        buildings_snapshot,
-        merge_building_lineage,
-        merge_buildings,
-        merge_source_attributes,
-        register_source,
-        register_spec,
-    )
-    from sources import nsi_spec
-
-    spec = nsi_spec()
-    require_branch(spark, catalog, branch, namespace)
-    register_spec(spark, spec, catalog, namespace)
-    register_source(spark, spec, catalog, namespace)
-    before = buildings_snapshot(spark, catalog, namespace, branch)
-    n = merge_buildings(spark, spec, parquet_path, catalog, namespace, branch)
-    merge_source_attributes(spark, spec, parquet_path, catalog, namespace, branch)
-    merge_building_lineage(
-        spark, spec, catalog, namespace, branch, version, since=before
-    )
-    return n
-
-
-def load_geometries(
-    spark: SparkSession,
-    parquet_path: Path,
-    catalog: str,
-    namespace: str = NAMESPACE,
-    branch: str | None = None,
-) -> int:
-    """Upsert the NSI 'point' geometry of every NSI building on `branch`.
-
-    One row per NSI structure, `building_id` = `fd_id`, kept only for
-    buildings present on the branch (logical FK). `geometry_id` is the stable
-    hash from `geometry_id_expr()`; the write is refused if it collides with
-    a different natural key. Existing rows are updated only when the point or
-    CRS changed, and `is_selected_for_export` is never overwritten, so a
-    selection migration survives a reload. NSI points of NSI buildings that
-    are missing from the parquet are deleted, and so are geometries from any
-    source whose building is gone. `geom` is a native GEOMETRY(3857); query
-    it with Sedona via `sedona_geom_sql()`
-    (`ST_GeomFromWKB(spark_st_asbinary(geom))`).
-
-    Run after `load_buildings` for the same parquet and branch. Delegates to
-    `ingest_source.merge_geometries` with the built-in NSI spec. Returns the
-    count of NSI-derived geometries at the branch head.
-    """
-    from ingest_source import merge_geometries
-    from sources import nsi_spec
-
-    require_branch(spark, catalog, branch, namespace)
-    return merge_geometries(spark, nsi_spec(), parquet_path, catalog, namespace, branch)
 
 
 def geoparquet_covering_columns(schema: pa.Schema) -> set[str]:
@@ -1154,21 +954,6 @@ def geoparquet_covering_columns(schema: pa.Schema) -> set[str]:
     return columns
 
 
-def diagnostic_coverage_check(parquet_path: Path) -> list[str]:
-    """Return a list of NSI columns that the schema does not map.
-
-    Guards against NSI release drift silently dropping fields: any column
-    present in the parquet but absent from NSI_SCALAR_FIELDS + {'shape'} is
-    reported here. GeoParquet covering columns (see
-    `geoparquet_covering_columns`) are derived from `shape`, so they are not
-    reported.
-    """
-    schema = pq.ParquetFile(str(parquet_path)).schema_arrow
-    parquet_cols = {f.name for f in schema}
-    known = set(NSI_SCALAR_FIELDS) | {"shape"} | geoparquet_covering_columns(schema)
-    return sorted(parquet_cols - known)
-
-
 def _key_value(text: str) -> tuple[str, str]:
     key, sep, value = text.partition("=")
     if not sep or not key.strip():
@@ -1184,7 +969,7 @@ def layouts_from_args(
     """Apply `--partition` / `--write-order` overrides on top of `base`.
 
     Values are the comma-separated clause body (`"bucket(16, building_id)"`,
-    `"cbfips, x"`); an empty value or `none` clears the default.
+    `"census_block, longitude"`); an empty value or `none` clears the default.
     """
     layouts = dict(base)
 
@@ -1268,136 +1053,6 @@ def settings_from_args(args: argparse.Namespace) -> SparkSettings:
     )
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    ap.add_argument(
-        "--parquet", type=Path, required=True, help="Path to the NSI parquet file."
-    )
-    add_session_arguments(ap)
-    ap.add_argument(
-        "--partition",
-        type=_key_value,
-        action="append",
-        default=[],
-        metavar="TABLE=SPEC",
-        help="Override a table's partition spec at creation, e.g. "
-        "'geometries=bucket(16, building_id)' or 'buildings=none'; repeatable.",
-    )
-    ap.add_argument(
-        "--write-order",
-        type=_key_value,
-        action="append",
-        default=[],
-        metavar="TABLE=COLUMNS",
-        help="Override a table's write sort order at creation, e.g. "
-        "'buildings=cbfips, x'; repeatable.",
-    )
-    versioning = ap.add_argument_group(
-        "versioning", "Record the load as a named inventory version (Iceberg tag)."
-    )
-    versioning.add_argument(
-        "--version",
-        help="Version name to commit after the load, e.g. nsi-2024.1. Without it "
-        "the tables are updated but no version is recorded.",
-    )
-    versioning.add_argument(
-        "--branch",
-        default="main",
-        help="Branch to load into (default: main). Project branches are created "
-        "with `rqm_version.py branch create`.",
-    )
-    versioning.add_argument(
-        "--editor", default=None, help="Who is committing the version (default: $USER)."
-    )
-    versioning.add_argument(
-        "--reason", default=None, help="Why the version is committed."
-    )
-    versioning.add_argument(
-        "--parent",
-        default=None,
-        help="Parent version (default: the nearest version in the branch history).",
-    )
-    versioning.add_argument(
-        "--kind",
-        default="release",
-        choices=["release", "edit"],
-        help="release: a new source dataset (default); edit: a revised copy.",
-    )
-    args = ap.parse_args()
-
-    if not args.parquet.exists():
-        print(f"error: parquet not found: {args.parquet}", file=sys.stderr)
-        return 2
-    if args.version:
-        validate_ref_name(args.version, "version")
-    if args.branch != "main":
-        validate_ref_name(args.branch, "branch")
-
-    unmapped = diagnostic_coverage_check(args.parquet)
-    if unmapped:
-        print(
-            "warning: NSI columns present in parquet but not mapped by this "
-            f"schema (release drift?): {unmapped}",
-            file=sys.stderr,
-        )
-
-    settings = settings_from_args(args)
-    layouts = layouts_from_args(args.partition, args.write_order)
-    cat, ns, branch = args.catalog, args.namespace, args.branch
-
-    spark = build_spark(settings)
-    try:
-        apply_schema(spark, cat, layouts, ns)
-        if args.version:
-            from versioning import ensure_version_available
-
-            # Fail before touching the tables rather than after the load.
-            ensure_version_available(spark, cat, args.version, ns)
-        n_buildings = load_buildings(
-            spark, args.parquet, cat, ns, branch, version=args.version
-        )
-        n_geoms = load_geometries(spark, args.parquet, cat, ns, branch)
-        parquet_rows = pq.ParquetFile(str(args.parquet)).metadata.num_rows
-        print(
-            f"OK: loaded {n_buildings} buildings, {n_geoms} geometries "
-            f"from {parquet_rows} parquet rows into branch {branch!r} "
-            f"of the Iceberg warehouse at {args.warehouse}."
-        )
-        # Both counts cover NSI rows only, so other loaded sources don't count.
-        if n_buildings != parquet_rows or n_geoms != parquet_rows:
-            print("warning: row-count mismatch; smoke tests will fail", file=sys.stderr)
-            return 1
-        if args.version:
-            from versioning import commit_version, file_sha256
-
-            info = commit_version(
-                spark,
-                cat,
-                args.version,
-                editor=args.editor or default_editor(),
-                reason=args.reason,
-                branch=branch,
-                kind=args.kind,
-                parent=args.parent,
-                source_ref=NSI_SOURCE_REF,
-                source_uri=str(args.parquet.resolve()),
-                source_sha256=file_sha256(args.parquet),
-                namespace=ns,
-            )
-            print(
-                f"OK: committed version {info['version_name']!r} on {branch!r} "
-                f"(parent {info['parent_version']!r}): +{info['n_added']} added, "
-                f"-{info['n_removed']} removed, ~{info['n_changed']} changed."
-            )
-        else:
-            print("note: no --version given; this load is not recorded as a version.")
-    finally:
-        spark.stop()
-    return 0
-
-
 def default_editor() -> str:
     """Editor recorded when none is given: the OS user name."""
     import getpass
@@ -1406,7 +1061,3 @@ def default_editor() -> str:
         return getpass.getuser()
     except (KeyError, OSError):  # no user database entry (some containers)
         return "unknown"
-
-
-if __name__ == "__main__":
-    sys.exit(main())

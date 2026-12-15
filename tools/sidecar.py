@@ -23,7 +23,7 @@ from typing import Any
 from ingest_nsi import NAMESPACE, conform_buildings, table_name
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
-from sources import COMPUTED_FIELDS, MAPPABLE_FIELDS
+from sources import COMPUTED_FIELDS, DERIVED_FROM_CENSUS_BLOCK, MAPPABLE_FIELDS
 
 # Parsed spec documents by spec_sha256. A hash names one immutable document,
 # so the cache never goes stale.
@@ -151,14 +151,16 @@ def source_of(
         id_column = (spec.get("id") or {}).get("column")
         rule = None
         note = {
-            "building_id": "computed from the source id (id.column "
-            f"{id_column!r}; ADR-multi-source)",
+            "building_id": "hash of source_ref and the source id (id.column "
+            f"{id_column!r}; ADR-universal-building-schema)",
             "source_ref": "the spec's source_ref",
             "source_record_id": f"the source id column {id_column!r}",
+            "longitude": "derived from the computation point (WGS84)",
+            "latitude": "derived from the computation point (WGS84)",
             "ingested_at": "load time",
         }[target_field]
-    elif rule is None and target_field in ("x", "y"):
-        note = "unmapped: derived from the computation point (WGS84 lon / lat)"
+    elif rule is None and target_field in DERIVED_FROM_CENSUS_BLOCK:
+        note = "unmapped: derived from census_block"
     elif rule is None:
         note = "unmapped: NULL for this source"
     elif "expr" in rule:
@@ -167,6 +169,8 @@ def source_of(
         note = "code crosswalk of the input column"
     elif "from" not in rule:
         note = "constant default"
+    elif "unit" in rule:
+        note = f"converted from {rule['unit']}"
     return {
         "building_id": lineage["building_id"],
         "source_ref": lineage["source_ref"],

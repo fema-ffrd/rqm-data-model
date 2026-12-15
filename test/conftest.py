@@ -1,5 +1,6 @@
 """Shared pytest fixtures: a Spark + Sedona session over an Iceberg warehouse
-seeded with the NSI sample parquet.
+seeded with the NSI sample parquet, loaded through the user-style NSI spec
+`test/data/sources/nsi-2022-public.yaml` (ADR-universal-building-schema).
 
 The session is created once per pytest session (expensive to start Spark)
 and the ingest runs once against a scratch warehouse under
@@ -11,6 +12,7 @@ where `prefix` is `<catalog>.<namespace>` (`rqm.inventory`), so
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -21,7 +23,9 @@ TEST_DIR = Path(__file__).resolve().parent
 REPO = TEST_DIR.parent
 TOOLS = REPO / "tools"
 SAMPLE_PARQUET = TEST_DIR / "data" / "nsi.parquet"
-WAREHOUSE = TEST_DIR / "warehouse-pytest"
+NSI_SPEC = TEST_DIR / "data" / "sources" / "nsi-2022-public.yaml"
+# RQM_PYTEST_WAREHOUSE lets concurrent pytest runs use separate warehouses.
+WAREHOUSE = TEST_DIR / os.environ.get("RQM_PYTEST_WAREHOUSE", "warehouse-pytest")
 CATALOG = "rqm"
 
 # Make tools/ importable so tests can call build_spark / apply_schema / etc.
@@ -62,14 +66,10 @@ def spark_session():
 @pytest.fixture(scope="session")
 def ingested_spark(spark_session, nsi_parquet: Path):
     """Create the Iceberg tables and load the NSI sample into catalog `rqm`."""
-    from ingest_nsi import (  # type: ignore[import-not-found]
-        NAMESPACE,
-        apply_schema,
-        load_buildings,
-        load_geometries,
-    )
+    from ingest_nsi import NAMESPACE, apply_schema  # type: ignore[import-not-found]
+    from ingest_source import load_source  # type: ignore[import-not-found]
+    from sources import load_spec  # type: ignore[import-not-found]
 
     apply_schema(spark_session, CATALOG)
-    load_buildings(spark_session, nsi_parquet, CATALOG)
-    load_geometries(spark_session, nsi_parquet, CATALOG)
+    load_source(spark_session, load_spec(NSI_SPEC), nsi_parquet, CATALOG)
     yield spark_session, f"{CATALOG}.{NAMESPACE}"

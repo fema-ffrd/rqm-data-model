@@ -1,0 +1,57 @@
+# Export profile: the column layout of the National Structure Inventory 2022
+# public release, for tools that read NSI files (HEC-FIA, go-consequences,
+# ...). Rebuilt from the canonical columns plus the NSI-only fields that the
+# NSI spec (test/data/sources/nsi-2022-public.yaml) keeps in the sidecar;
+# those are NULL for buildings of other sources. `fd_id` is the native id
+# when it is an integer, else the building_id.
+profile: nsi-2022
+description: >
+  NSI 2022 public-release layout (one row per structure, `shape` as WKB
+  Point in EPSG:3857), rebuilt from the universal building schema.
+geometry: {as: wkb, column: shape}
+columns:
+  fd_id: {expr: "coalesce(try_cast(source_record_id AS BIGINT), building_id)", type: bigint}
+  bid: {sidecar: bid}
+  usastrucid: {sidecar: usastrucid}
+  ftprntid: {sidecar: ftprntid}
+  ftprntsrc: {sidecar: ftprntsrc}
+  source: {sidecar: source}
+  occtype: occupancy_type
+  st_damcat: damage_category
+  bldgtype: {from: general_building_type, map: {W: W, M: M, C: C, S: S, MH: H}}
+  num_story: {from: number_stories, type: double}
+  sqft: area
+  ftprntsqft: footprint_area
+  bldheight: {expr: "building_height * 0.3048", type: double}  # NSI publishes meters
+  med_yr_blt: {from: year_built, type: bigint}
+  found_type: foundation_type
+  found_ht: {from: first_floor_height, type: double}
+  val_struct: building_cost
+  val_cont: content_cost
+  val_vehic: vehicle_cost
+  ornl_low: {sidecar: ornl_low, type: double}
+  ornl_med: {sidecar: ornl_med, type: double}
+  ornl_hgh: {sidecar: ornl_hgh, type: double}
+  resunits: {sidecar: resunits, type: bigint}
+  novehprob: {sidecar: novehprob, type: double}
+  vehperunit: {sidecar: vehperunit, type: double}
+  pop2amu65: {sidecar: pop2amu65, type: bigint}
+  pop2amo65: {sidecar: pop2amo65, type: bigint}
+  pop2pmu65: {sidecar: pop2pmu65, type: bigint}
+  pop2pmo65: {sidecar: pop2pmo65, type: bigint}
+  u65disable: {sidecar: u65disable, type: double}
+  o65disable: {sidecar: o65disable, type: double}
+  students: {sidecar: students, type: bigint}
+  firmzone: {sidecar: firmzone}
+  zone_sub: {sidecar: zone_sub}
+  static_bfe: {sidecar: static_bfe, type: double}
+  ground_elv: {from: ground_elevation, type: double}
+  grnd_elv_m: {sidecar: grnd_elv_m, type: double}
+  pctlowclr: {sidecar: pctlowclr, type: double}
+  fullrep: {sidecar: fullrep, type: double}
+  depindex: {sidecar: depindex, type: double}
+  creprcnt: {sidecar: creprcnt, type: double}
+  crerank: {sidecar: crerank, type: double}
+  cbfips: census_block
+  x: longitude
+  y: latitude

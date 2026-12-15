@@ -39,10 +39,11 @@ Keep large NSI inputs, Iceberg warehouses, and exports there:
 ```
 /data/rqm/
 ├── data/nsi2026_public_wkb.parquet   # nationwide NSI input
-├── warehouse-notebook/               # Iceberg warehouse + catalog.db shared by the three demos (reset by 01)
+├── warehouse-notebook/               # Iceberg warehouse + catalog.db shared by the four demos (reset by 01)
 ├── exports-notebook/                 # analysis-ready exports (01_setup_demo.ipynb)
 ├── versioning-notebook/              # 02_versioning_demo.ipynb inputs/exports (recreated each run)
-└── multi-source-notebook/            # 03_multi_source_demo.ipynb inputs/exports (recreated each run)
+├── multi-source-notebook/            # 03_multi_source_demo.ipynb inputs/exports (recreated each run)
+└── multi-geometry-notebook/          # 04_multi_geometry_demo.ipynb inputs/exports (recreated each run)
 ```
 
 After the first rebuild with the volume, copy the nationwide file in once
@@ -56,8 +57,16 @@ cp test/data/nsi2026_public_wkb.parquet "$RQM_DATA_DIR/data/"
 pass volume paths explicitly:
 
 ```bash
-python tools/ingest_nsi.py \
-    --parquet "$RQM_DATA_DIR/data/nsi2026_public_wkb.parquet" \
+python tools/ingest_source.py \
+    --spec test/data/sources/nsi-2022-public.yaml \
+    --input "$RQM_DATA_DIR/data/nsi2026_public_wkb.parquet" \
     --warehouse "$RQM_DATA_DIR/warehouse" \
     --conf spark.driver.memory=8g
 ```
+
+NSI is loaded through a user-provided spec like any other source
+(ADR-universal-building-schema). The 2022 public spec fits releases with the
+same column layout; for a release whose columns differ, copy it, adjust the
+`fields:` / `sidecar:` mappings (keep `source_ref: NSI` so building ids stay
+stable), and pass that spec instead. The load reports input columns the spec
+does not read.

@@ -12,16 +12,16 @@ input:
   geometry: {kind: point, lon: LON, lat: LAT}
 id: {column: SURVEY_ID}
 fields:
-  occtype:
+  occupancy_type:
     from: USE_OBSERVED
     map: {Residential: RES1, Commercial: COM1, Industrial: IND2}
     default: RES1
-  st_damcat:
+  damage_category:
     from: USE_OBSERVED
     map: {Residential: RES, Commercial: COM, Industrial: IND}
-  found_ht: FFH_FT
-  found_type:
+  first_floor_height: FFH_FT
+  foundation_type:
     from: FOUNDATION
     map: {"Slab on grade": S, Crawlspace: C, Basement: B, "Pier/post": P}
-  num_story: STORIES
-  cbfips: BLOCK_GEOID
+  number_stories: STORIES
+  census_block: BLOCK_GEOID

@@ -1,0 +1,19 @@
+# Geometry-only source spec: LOD0 footprints and LOD1 block models of 50 NSI
+# buildings in Rockwall County, TX
+# (test/data/rockwall_nsi_flood_building_versions/, a zipped FileGDB).
+# It maps no buildings: `attach_to: NSI` attaches each layer's geometry to
+# the NSI building whose fd_id is in FD_ID (ADR-universal-building-schema).
+# The LOD1 layer is an ESRI MultiPatch (read as TIN Z), converted by GDAL to
+# MULTIPOLYGON Z surfaces; its Z is absolute elevation in meters.
+source_ref: ROCKWALL-LOD
+source_name: Rockwall NSI building footprints (LOD0) and block models (LOD1)
+source_kind: remote_sensing
+description: >
+  Footprint polygons (USA Structures layout) and extruded LOD1 MultiPatch
+  block models for 50 NSI buildings in the Rockwall 1% annual-chance
+  floodplain, keyed by NSI fd_id.
+attach_to: NSI
+input: {format: filegdb, crs: EPSG:3857}
+geometries:
+  - {layer: RockwallArea_NSI_1pct_50Buildings_LOD0, kind: polygon, lod: 0, key: FD_ID}
+  - {layer: RockwallArea_NSI_1pct_50Buildings_LOD1, kind: surface_3d, lod: 1, key: FD_ID}

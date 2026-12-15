@@ -5,7 +5,7 @@ Usage
     python tools/rqm_version.py --warehouse WH list
     python tools/rqm_version.py --warehouse WH diff nsi-2024 nsi-2025 [--show 20] \
         [--include-sidecar] [--include-lineage]
-    python tools/rqm_version.py --warehouse WH history 120262564
+    python tools/rqm_version.py --warehouse WH history -7521638688394794919
     python tools/rqm_version.py --warehouse WH branch list
     python tools/rqm_version.py --warehouse WH branch create calibration --from nsi-2025
     python tools/rqm_version.py --warehouse WH branch merge calibration \\
@@ -13,18 +13,19 @@ Usage
     python tools/rqm_version.py --warehouse WH branch drop calibration
     python tools/rqm_version.py --warehouse WH export nsi-2025 out/ [--where SQL] \
         [--source NSI --source COUNTY-ASSESSOR] [--no-include-sidecar] \
-        [--no-include-lineage]
+        [--no-include-lineage] [--profile inland-consequences]
     python tools/rqm_version.py --warehouse WH sources list
     python tools/rqm_version.py --warehouse WH sources show COUNTY-ASSESSOR
     python tools/rqm_version.py --warehouse WH specs list [--source REF]
     python tools/rqm_version.py --warehouse WH specs show <spec_sha256 or prefix>
     python tools/rqm_version.py --warehouse WH check
 
-Versions are created by loading data: `ingest_nsi.py --version NAME` or
-`ingest_source.py --spec SPEC --version NAME` (onto main or `--branch`).
+Versions are created by loading data:
+`ingest_source.py --spec SPEC --input FILE --version NAME` (onto main or
+`--branch`).
 Edits made directly on a branch with Spark SQL are committed with
 `versioning.commit_version`. Session and catalog options are the same as for
-`ingest_nsi.py` (`--catalog`, `--namespace`, `--catalog-type`,
+`ingest_source.py` (`--catalog`, `--namespace`, `--catalog-type`,
 `--catalog-prop`, `--master`, `--conf`). Every command first applies the
 idempotent schema migration (`ingest_nsi.apply_schema`).
 """
@@ -95,7 +96,9 @@ def _parser() -> argparse.ArgumentParser:
     export.add_argument("version")
     export.add_argument("out_dir")
     export.add_argument(
-        "--where", default=None, help="SQL filter, e.g. \"occtype = 'RES1'\"."
+        "--where",
+        default=None,
+        help="SQL filter on the canonical columns, e.g. \"occupancy_type = 'RES1'\".",
     )
     export.add_argument(
         "--source",
@@ -117,6 +120,13 @@ def _parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Write _building_lineage.parquet and _source_specs.json (default: yes).",
+    )
+    export.add_argument(
+        "--profile",
+        default=None,
+        metavar="NAME_OR_PATH",
+        help="Export profile: a bundled one (inland-consequences, nsi-2022) or a "
+        "profile YAML (default: the canonical columns).",
     )
 
     sources = sub.add_parser(
@@ -211,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
                 sources=args.sources,
                 include_sidecar=args.include_sidecar,
                 include_lineage=args.include_lineage,
+                profile=args.profile,
                 namespace=ns,
             )
             print(json.dumps(manifest, indent=2))

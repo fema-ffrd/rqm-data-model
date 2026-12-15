@@ -14,6 +14,7 @@ test/warehouse-*/
 test/exports-*/
 test/versioning-notebook/
 test/multi-source-notebook/
+test/multi-geometry-notebook/
 spark-warehouse/
 derby.log
 metastore_db/

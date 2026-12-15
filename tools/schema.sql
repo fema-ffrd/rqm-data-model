@@ -1,5 +1,6 @@
 -- =============================================================================
--- RQM NSI-Minimal Schema — Apache Iceberg v3 DDL (Spark SQL dialect)
+-- RQM Universal Building Schema (data model 1.0) — Apache Iceberg v3 DDL
+-- (Spark SQL dialect)
 -- -----------------------------------------------------------------------------
 -- Executed against a Sedona-registered Spark 4.1 session with an Iceberg catalog
 -- named `rqm` (configured in tools/ingest_nsi.py / test/conftest.py).
@@ -28,97 +29,90 @@
 
 CREATE NAMESPACE IF NOT EXISTS rqm.inventory;
 
--- Columns added to an existing table after its creation are migrated by
--- `apply_schema` (ALTER TABLE ADD COLUMN, in DDL position, nullable): Iceberg
--- cannot add a required column, and Spark 4.1 does not support column
--- defaults, so readers coalesce NULLs in migrated columns
--- (`ingest_nsi.conform_buildings`).
+-- Data model 1.0 (ADR-universal-building-schema) is a clean break:
+-- `apply_schema` refuses a warehouse whose buildings table predates it (no
+-- 'rqm.schema-version' property); recreate such warehouses. Columns added to
+-- an existing 1.x table after its creation are migrated by `apply_schema`
+-- (ALTER TABLE ADD COLUMN, in DDL position, nullable): Iceberg cannot add a
+-- required column, and Spark 4.1 does not support column defaults, so
+-- readers fill missing columns with NULL (`ingest_nsi.conform_buildings`).
 
 -- -----------------------------------------------------------------------------
--- buildings: one row per structure per source inventory (ADR-multi-source).
--- The NSI field set is the shared column schema; every source maps onto it
--- through a YAML spec (tools/sources.py), and unmapped fields are NULL.
+-- buildings: one row per structure per source inventory, on the universal
+-- (source-agnostic) building schema (ADR-universal-building-schema). Every
+-- inventory, NSI included, maps onto these columns through a user-provided
+-- YAML spec (tools/sources.py); unmapped columns are NULL, and source fields
+-- with no column here go to source_attributes. Names follow the
+-- inland-consequences / sphere-core target fields; units are US customary
+-- (feet, square feet, USD).
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS rqm.inventory.buildings (
-    building_id   BIGINT    NOT NULL COMMENT 'Stable PK. NSI rows: the fd_id. Other sources: xxhash64(source_ref, source_record_id) with the sign bit set (always negative).',
-    source_ref    STRING    NOT NULL COMMENT 'FK -> sources.source_ref: the inventory this row came from (NSI for the National Structure Inventory).',
-    source_record_id STRING          COMMENT 'Native id of the structure in its source (NSI: fd_id as a string).',
-    fd_id         BIGINT             COMMENT 'NSI structure id (external natural key; source of building_id for NSI rows).',
-    bid           STRING             COMMENT 'NSI building id (UBID, e.g. 8645XMJC+QG9-2-2-3-1).',
-    usastrucid    STRING             COMMENT 'FEMA USA Structures id.',
-    ftprntid      STRING             COMMENT 'Footprint id as reported by NSI.',
-    ftprntsrc     STRING             COMMENT 'Footprint source tag.',
-    source        STRING             COMMENT 'NSI per-structure source code (e.g. P, H); prefixes geometries.source_ref.',
-    occtype       STRING    NOT NULL COMMENT 'Occupancy code (enum occtype).',
-    st_damcat     STRING             COMMENT 'Damage category (enum st_damcat).',
-    bldgtype      STRING             COMMENT 'Construction class (W1, M1, S1, ...).',
-    num_story     SMALLINT           COMMENT 'Story count.',
-    sqft          DOUBLE             COMMENT 'Reported structure area, square feet.',
-    ftprntsqft    DOUBLE             COMMENT 'Footprint-derived area, square feet.',
-    bldheight     FLOAT              COMMENT 'Building height, feet.',
-    med_yr_blt    SMALLINT           COMMENT 'Median year built.',
-    found_type    STRING             COMMENT 'Foundation type code (enum found_type).',
-    found_ht      FLOAT              COMMENT 'First-floor height above grade, feet.',
-    val_struct    DOUBLE             COMMENT 'Structure replacement value, USD.',
-    val_cont      DOUBLE             COMMENT 'Contents replacement value, USD.',
-    val_vehic     DOUBLE             COMMENT 'Vehicle value, USD.',
-    ornl_low      DOUBLE             COMMENT 'ORNL low-value estimate, USD.',
-    ornl_med      DOUBLE             COMMENT 'ORNL median-value estimate, USD.',
-    ornl_hgh      DOUBLE             COMMENT 'ORNL high-value estimate, USD.',
-    resunits      FLOAT              COMMENT 'Residential units.',
-    novehprob     FLOAT              COMMENT 'No-vehicle probability.',
-    vehperunit    FLOAT              COMMENT 'Vehicles per residential unit.',
-    pop2amu65     FLOAT              COMMENT '2 AM population, under 65.',
-    pop2amo65     FLOAT              COMMENT '2 AM population, 65 and over.',
-    pop2pmu65     FLOAT              COMMENT '2 PM population, under 65.',
-    pop2pmo65     FLOAT              COMMENT '2 PM population, 65 and over.',
-    u65disable    FLOAT              COMMENT 'Under-65 disabled population.',
-    o65disable    FLOAT              COMMENT '65-and-over disabled population.',
-    students      FLOAT              COMMENT 'Student population.',
-    firmzone      STRING             COMMENT 'FIRM flood zone code.',
-    zone_sub      STRING             COMMENT 'FIRM zone subtype.',
-    static_bfe    FLOAT              COMMENT 'Static base flood elevation, feet.',
-    ground_elv    FLOAT              COMMENT 'Ground elevation, feet.',
-    grnd_elv_m    FLOAT              COMMENT 'Ground elevation, meters.',
-    pctlowclr     FLOAT              COMMENT 'NSI pctlowclr indicator.',
-    fullrep       FLOAT              COMMENT 'NSI fullrep indicator.',
-    depindex      FLOAT              COMMENT 'NSI dependency index.',
-    creprcnt      FLOAT              COMMENT 'NSI community-resilience percent.',
-    crerank       FLOAT              COMMENT 'NSI community-resilience rank (fractional, 0-1).',
-    cbfips        STRING             COMMENT 'Census block GEOID (15-digit FIPS).',
-    x             DOUBLE             COMMENT 'Longitude (WGS84) of the structure point, as NSI publishes it; denormalized from the computation geometry.',
-    y             DOUBLE             COMMENT 'Latitude (WGS84) of the structure point, as NSI publishes it; denormalized from the computation geometry.',
-    ingested_at   TIMESTAMP NOT NULL COMMENT 'When this row was last written (insert, or update by a load that changed it).'
+    building_id           BIGINT    NOT NULL COMMENT 'Stable PK: xxhash64(source_ref, source_record_id) with the sign bit set (always negative), for every source.',
+    source_ref            STRING    NOT NULL COMMENT 'FK -> sources.source_ref: the inventory this row came from.',
+    source_record_id      STRING    NOT NULL COMMENT 'Native id of the structure in its source, as a string (integral ids without a decimal part).',
+    occupancy_type        STRING    NOT NULL COMMENT 'Hazus occupancy class (enum occupancy_type; qualified codes such as RES1-1SNB allowed).',
+    damage_category       STRING             COMMENT 'Damage category (enum damage_category: RES, COM, IND, PUB, AGR).',
+    general_building_type STRING             COMMENT 'General construction type (enum general_building_type: W, M, C, S, MH).',
+    foundation_type       STRING             COMMENT 'Foundation type (enum foundation_type: S, C, B, P, F, W, I).',
+    number_stories        FLOAT              COMMENT 'Number of stories above grade (fractional allowed, e.g. 1.5).',
+    area                  DOUBLE             COMMENT 'Building floor area, square feet.',
+    footprint_area        DOUBLE             COMMENT 'Footprint area, square feet.',
+    building_height       FLOAT              COMMENT 'Building height above grade, feet.',
+    year_built            SMALLINT           COMMENT 'Year built (or a representative year for the structure).',
+    ground_elevation      FLOAT              COMMENT 'Ground elevation at the structure, feet, in vertical_datum.',
+    first_floor_height    FLOAT              COMMENT 'First-floor height above adjacent grade, feet.',
+    vertical_datum        STRING             COMMENT 'Vertical datum of ground_elevation (enum vertical_datum: NAVD88, NGVD29, UNKNOWN).',
+    building_cost         DOUBLE             COMMENT 'Structure value, USD (basis: value_basis).',
+    content_cost          DOUBLE             COMMENT 'Contents value, USD (basis: value_basis).',
+    inventory_cost        DOUBLE             COMMENT 'Business inventory value, USD (basis: value_basis).',
+    vehicle_cost          DOUBLE             COMMENT 'Vehicle value attributed to the structure, USD.',
+    value_basis           STRING             COMMENT 'Valuation basis of the cost columns (enum value_basis: replacement, depreciated, market, assessed, unknown).',
+    value_year            SMALLINT           COMMENT 'Price year of the cost columns.',
+    census_block          STRING             COMMENT 'Census block GEOID (15-digit FIPS).',
+    county_fips           STRING             COMMENT '5-digit county FIPS; derived from census_block when unmapped.',
+    state_fips            STRING             COMMENT '2-digit state FIPS; derived from census_block when unmapped. Partition key.',
+    street_address        STRING             COMMENT 'Street address.',
+    city                  STRING             COMMENT 'City or place name.',
+    zip_code              STRING             COMMENT 'ZIP code.',
+    longitude             DOUBLE             COMMENT 'WGS84 longitude of the selected computation point (always derived at load).',
+    latitude              DOUBLE             COMMENT 'WGS84 latitude of the selected computation point (always derived at load).',
+    ingested_at           TIMESTAMP NOT NULL COMMENT 'When this row was last written (insert, or update by a load that changed it).'
 ) USING iceberg
 TBLPROPERTIES (
-    'format-version'    = '3',
-    'write.delete.mode' = 'merge-on-read',
-    'write.update.mode' = 'merge-on-read',
-    'write.merge.mode'  = 'merge-on-read'
+    'format-version'     = '3',
+    'rqm.schema-version' = '1.0',
+    'write.delete.mode'  = 'merge-on-read',
+    'write.update.mode'  = 'merge-on-read',
+    'write.merge.mode'   = 'merge-on-read'
 );
 
 -- -----------------------------------------------------------------------------
--- geometries: first-class geometry. One row per (building, representation,
--- alternate). Every load creates one row per structure with role='point',
--- purpose='computation'; polygon sources add a role='footprint' row.
+-- geometries: first-class geometry. One row per (source, building,
+-- representation, level of detail, alternate). Every building has one
+-- role='point', purpose='computation' row; polygon sources add a
+-- role='footprint' row (lod 0), 3D sources a role='envelope_3d' row (lod
+-- 1-3, MULTIPOLYGON Z surfaces), and geometry-only specs attach further
+-- representations to buildings of another source.
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS rqm.inventory.geometries (
-    geometry_id            BIGINT    NOT NULL COMMENT 'Stable PK: xxhash64 of (source_ref, building_id, role, purpose, alt_group_key); same id on every re-ingest.',
+    geometry_id            BIGINT    NOT NULL COMMENT 'Stable PK: xxhash64 of (source_ref, building_id, role, purpose, lod, alt_group_key); same id on every re-ingest.',
     building_id            BIGINT    NOT NULL COMMENT 'FK -> buildings.building_id (logical).',
-    role                   STRING    NOT NULL COMMENT 'point | footprint.',
+    role                   STRING    NOT NULL COMMENT 'point | footprint | envelope_3d (enum geometry_role).',
     purpose                STRING    NOT NULL COMMENT 'computation | hazard_sampling | display | qc.',
+    lod                    SMALLINT  NOT NULL COMMENT 'CityGML-style level of detail: 0 for points and footprints, 1-3 for envelope_3d.',
     is_selected_for_export BOOLEAN   NOT NULL COMMENT 'Exactly one TRUE per (building_id, purpose=computation).',
     alt_group_key          STRING             COMMENT 'Groups alternates at the same (building_id, role).',
-    source_ref             STRING             COMMENT 'Source dataset identifier: the building''s sources.source_ref, or <source_ref>-<subcode> (NSI-P, NSI-H).',
+    source_ref             STRING             COMMENT 'Source that wrote the geometry: its sources.source_ref, or <source_ref>:<subcode> when the spec names a subcode column.',
     crs                    STRING    NOT NULL COMMENT 'EPSG string for the geometry in this row; must equal the geom column CRS (EPSG:3857).',
-    geom                   GEOMETRY(3857) NOT NULL COMMENT 'Native Iceberg v3 geometry, EPSG:3857. Sedona reads via ST_GeomFromWKB(spark_st_asbinary(geom)); writes via spark_st_setsrid(spark_st_geomfromwkb(wkb), 3857).',
+    geom                   GEOMETRY(3857) NOT NULL COMMENT 'Native Iceberg v3 geometry, EPSG:3857 (envelope_3d Z in meters; point Z kept as the source publishes it). Sedona reads via ST_GeomFromWKB(spark_st_asbinary(geom)); writes via spark_st_setsrid(spark_st_geomfromwkb(wkb), 3857).',
     ingested_at            TIMESTAMP NOT NULL COMMENT 'When this row was last written (insert, or update by a load that changed it).'
 ) USING iceberg
 TBLPROPERTIES (
-    'format-version'    = '3',
-    'write.delete.mode' = 'merge-on-read',
-    'write.update.mode' = 'merge-on-read',
-    'write.merge.mode'  = 'merge-on-read'
+    'format-version'     = '3',
+    'rqm.schema-version' = '1.0',
+    'write.delete.mode'  = 'merge-on-read',
+    'write.update.mode'  = 'merge-on-read',
+    'write.merge.mode'   = 'merge-on-read'
 );
 
 -- -----------------------------------------------------------------------------
@@ -173,7 +167,7 @@ CREATE TABLE IF NOT EXISTS rqm.inventory.sources (
     source_name  STRING    NOT NULL COMMENT 'Human-readable name.',
     source_kind  STRING    NOT NULL COMMENT 'Enum source_kind: national_inventory | local_inventory | commercial_inventory | project_inventory | field_survey | remote_sensing | other.',
     description  STRING             COMMENT 'Free text.',
-    spec_sha256  STRING             COMMENT 'FK -> source_specs.spec_sha256: canonical SHA-256 of the YAML mapping spec last used to load the source (rows written before ADR-source-sidecar-attributes hold the file hash until the source is reloaded).',
+    spec_sha256  STRING             COMMENT 'FK -> source_specs.spec_sha256: canonical SHA-256 of the YAML mapping spec last used to load the source.',
     updated_at   TIMESTAMP NOT NULL COMMENT 'When this row was last written.',
     sidecar_schema MAP<STRING, STRING> COMMENT 'Sidecar output key -> declared type from the spec (source_attributes). NULL if the source has no sidecar.'
 ) USING iceberg
@@ -207,7 +201,7 @@ CREATE TABLE IF NOT EXISTS rqm.inventory.inventory_versions (
     merged_version         STRING             COMMENT 'For kind=merge: the branch version merged in.',
     branch                 STRING    NOT NULL COMMENT 'Iceberg branch the version was committed on (main or a project branch).',
     kind                   STRING    NOT NULL COMMENT 'release | edit | merge (enum version_kind).',
-    source_ref             STRING             COMMENT 'FK -> sources.source_ref: the source a release loaded (NULL for edits, merges, and versions committed before multi-source support).',
+    source_ref             STRING             COMMENT 'FK -> sources.source_ref: the source a release loaded (NULL for edits and merges).',
     source_uri             STRING             COMMENT 'Input file loaded for this version (NULL for in-place edits and merges).',
     source_sha256          STRING             COMMENT 'SHA-256 of the input file.',
     editor                 STRING    NOT NULL COMMENT 'Who committed the version.',
@@ -219,7 +213,7 @@ CREATE TABLE IF NOT EXISTS rqm.inventory.inventory_versions (
     n_buildings            BIGINT    NOT NULL COMMENT 'Buildings in the version.',
     n_added                BIGINT    NOT NULL COMMENT 'Buildings added relative to parent_version (all of them for a root).',
     n_removed              BIGINT    NOT NULL COMMENT 'Buildings removed relative to parent_version.',
-    n_changed              BIGINT    NOT NULL COMMENT 'Buildings whose attributes or computation point changed relative to parent_version.',
+    n_changed              BIGINT    NOT NULL COMMENT 'Buildings whose attributes or geometries changed relative to parent_version.',
     created_at             TIMESTAMP NOT NULL COMMENT 'When the version was committed (record time).'
 ) USING iceberg
 TBLPROPERTIES ('format-version' = '3');
@@ -233,6 +227,6 @@ CREATE TABLE IF NOT EXISTS rqm.inventory.inventory_changes (
     version_name    STRING        NOT NULL COMMENT 'FK -> inventory_versions.version_name.',
     building_id     BIGINT        NOT NULL COMMENT 'FK -> buildings.building_id (logical; the row may be gone in later versions).',
     change_kind     STRING        NOT NULL COMMENT 'added | removed | modified (enum change_kind).',
-    changed_columns ARRAY<STRING>          COMMENT 'For modified: buildings columns that changed, plus geom when the selected computation point moved.'
+    changed_columns ARRAY<STRING>          COMMENT 'For modified: buildings columns that changed, geom when the selected computation point moved, and geometry:<role>:lod<n> when another geometry of the building was added, changed, or removed.'
 ) USING iceberg
 TBLPROPERTIES ('format-version' = '3');
