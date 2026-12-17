@@ -29,9 +29,13 @@ A prior exploration on `feature/hybrid_data_model` built the full RQM wish list 
 
 Primary and foreign keys are logical (Iceberg does not enforce them). The ingest script and the smoke tests enforce the invariants listed in the ADR.
 
+![RQM System Architecture — Iceberg & PostGIS](diagrams/rqm-architecture.png)
+
 ## Data model
 
-Six inventory tables plus two versioning tables, all in the Iceberg namespace `inventory` (`rqm.inventory.<table>`). See [data-dictionary/data-dictionary.md](data-dictionary/data-dictionary.md) for the generated field reference and [diagrams/rqm-erd.mmd](diagrams/rqm-erd.mmd) for the ERD.
+Six inventory tables plus two versioning tables, all in the Iceberg namespace `inventory` (`rqm.inventory.<table>`). See [data-dictionary/data-dictionary.md](data-dictionary/data-dictionary.md) for the generated field reference and [diagrams/rqm-erd.mmd](diagrams/rqm-erd.mmd) for the column-level ERD.
+
+![RQM Data Model 1.0 — Architecture & Data-Flow Overview](diagrams/rqm-data-model.png)
 
 | Table | Purpose | Rows per load |
 |---|---|---|
@@ -80,9 +84,10 @@ rqm-data-model/
 │   ├── preview_dict.py            # validates + renders the Markdown
 │   └── requirements.txt           # optional pip deps; devcontainer uses environment.yml
 ├── diagrams/
+│   ├── rqm-architecture.png       # system architecture (Iceberg + PostGIS, 8 core tables)
+│   ├── rqm-data-model.png         # data-flow & 8-table schema overview
 │   ├── rqm-erd.mmd                # Mermaid ERD (universal building schema)
-│   ├── rqm-erd-full.mmd           # archived hybrid ERD (reference only)
-│   └── pfrl-erd.png               # pre-rename PNG snapshot
+│   └── rqm-erd-full.mmd           # archived hybrid ERD (reference only)
 ├── docs/
 │   ├── decisions/
 │   │   ├── ADR-nsi-minimal.md     # the narrowing from the hybrid exploration
